@@ -41,6 +41,7 @@ download_with_subs() {
         --sub-langs "$sub_lang" \
         --convert-subs srt \
         --embed-subs \
+        --embed-chapters \
         --compat-options no-keep-subs \
         --merge-output-format mkv \
         ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \

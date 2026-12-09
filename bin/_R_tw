@@ -1,39 +1,85 @@
 #!/usr/bin/env bash
 
+config_file="$HOME/.config/tmuxs"
+
+editor_cmd="${EDITOR:-}"
+if [[ -z "$editor_cmd" ]]; then
+    for candidate in nvim vim vi nano; do
+        if command -v "$candidate" >/dev/null 2>&1; then
+            editor_cmd="$candidate"
+            break
+        fi
+    done
+fi
+if [[ -z "$editor_cmd" ]]; then
+    echo "Error: no editor found (set \$EDITOR)" >&2
+    exit 1
+fi
+
 if [[ $# -eq 1 ]]; then
     selected=$1
 else
-    mapfile -t lines < "$HOME/.config/tmuxs"
-    selected_dirs=()
+    if [[ ! -f "$config_file" ]]; then
+        mkdir -p "$HOME/.config"
+        "$editor_cmd" "$config_file"
+        if [[ ! -s "$config_file" ]]; then
+            exit 0
+        fi
+    fi
+
+    mapfile -t lines < "$config_file"
+    selected_items=()
 
     for line in "${lines[@]}"; do
-        [[ -z "$line" ]] && continue
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ -z "$line" || "$line" == \#* ]] && continue
         line="${line/#\~/$HOME}"
         if [[ "$line" == */ ]]; then
             while IFS= read -r d; do
-                selected_dirs+=("$d")
-            done < <(find "$line" -mindepth 1 -maxdepth 1 -type d)
+                selected_items+=("$d")
+            done < <(find "$line" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)
         else
-            selected_dirs+=("$line")
+            selected_items+=("$line")
         fi
     done
 
-    selected=$(printf '%s\n' "${selected_dirs[@]}" | fzf)
+    selected=$(printf '%s\n' "${selected_items[@]}" | fzf)
 fi
 
 if [[ -z $selected ]]; then
     exit 0
 fi
 
-selected_name=$(basename "$selected" | tr . _)
-
-if [[ -z $TMUX ]]; then
-    echo "Error: must be inside a tmux session"
+selected="${selected/#\~/$HOME}"
+if [[ -d "$selected" ]]; then
+    is_file=0
+    selected=$(CDPATH= cd -- "$selected" && pwd) || exit 1
+    work_dir="$selected"
+elif [[ -f "$selected" ]]; then
+    is_file=1
+    work_dir=$(CDPATH= cd -- "$(dirname -- "$selected")" && pwd) || exit 1
+    selected="$work_dir/$(basename -- "$selected")"
+else
+    echo "Error: '$selected' is not a file or directory" >&2
     exit 1
 fi
 
-if tmux list-windows -F '#W' | grep -q "^${selected_name}$"; then
+selected_name=$(basename -- "$selected" | tr . _)
+
+if [[ -z $TMUX ]]; then
+    echo "Error: must be inside a tmux session" >&2
+    exit 1
+fi
+
+if tmux list-windows -F '#W' | grep -qxF "$selected_name"; then
     tmux select-window -t "$selected_name"
 else
-    tmux new-window -n "$selected_name" -c "$selected"
+    if (( is_file )); then
+        tmux new-window -n "$selected_name" -c "$work_dir" \
+            sh -c "exec $editor_cmd \"\$1\"" _ "$selected"
+    else
+        tmux new-window -n "$selected_name" -c "$work_dir"
+    fi
 fi

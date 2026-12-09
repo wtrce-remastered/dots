@@ -10,6 +10,7 @@ import subprocess
 import sys
 import termios
 import time
+import unicodedata
 
 
 # --- Colors ---
@@ -165,6 +166,65 @@ class Terminal:
             return buf.decode("utf-8", errors="replace")
 
         return b.decode("latin1")
+
+
+# --- Display Width Helpers ---
+
+def char_width(ch: str) -> int:
+    if unicodedata.combining(ch):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+
+def str_width(s: str) -> int:
+    return sum(char_width(ch) for ch in s)
+
+
+def truncate_to_width(s: str, max_w: int) -> str:
+    if max_w <= 0:
+        return ""
+    if str_width(s) <= max_w:
+        return s
+    if max_w == 1:
+        return "…"
+    out: list[str] = []
+    w = 0
+    for ch in s:
+        cw = char_width(ch)
+        if w + cw > max_w - 1:
+            break
+        out.append(ch)
+        w += cw
+    out.append("…")
+    return "".join(out)
+
+
+def field_view(text: str, cursor: int, max_w: int) -> tuple[str, int]:
+    """Returns (visible_substring, cursor_col_offset) fitting within max_w columns."""
+    if max_w <= 0:
+        return "", 0
+    cursor = max(0, min(len(text), cursor))
+    if str_width(text) <= max_w:
+        return text, str_width(text[:cursor])
+
+    budget_before = max_w if cursor == len(text) else max(0, max_w - char_width(text[cursor]))
+    left = 0
+    w_before = str_width(text[:cursor])
+    while left < cursor and w_before > budget_before:
+        w_before -= char_width(text[left])
+        left += 1
+
+    out: list[str] = []
+    w = 0
+    for ch in text[left:]:
+        cw = char_width(ch)
+        if w + cw > max_w:
+            break
+        out.append(ch)
+        w += cw
+    return "".join(out), w_before
 
 
 # --- Readline / Emacs-style Field Editor ---
@@ -363,8 +423,9 @@ DEFAULT_BREAK = "5m"
 DEFAULT_SETS = "4"
 
 
-def run_config(term: Terminal) -> tuple[float, float, int] | None:
+def run_config(term: Terminal, initial_title: str = "") -> tuple[str, float, float, int] | None:
     fields = [
+        TextField("Session   ", initial_title),
         TextField("Work time ", DEFAULT_WORK),
         TextField("Break time", DEFAULT_BREAK),
         TextField("Sets      ", DEFAULT_SETS),
@@ -378,39 +439,48 @@ def run_config(term: Terminal) -> tuple[float, float, int] | None:
         buf = ["\033[2J"]  # clear screen
 
         # Center vertically & horizontally
-        block_height = 7
+        block_height = 8
         start_row = max(1, (rows - block_height) // 2 + 1)
         form_width = 34
         start_col = max(1, (cols - form_width) // 2 + 1)
+        max_text_w = max(1, cols - (start_col + 15))
 
         title = f"{C_BOLD}Pomodoro Setup{C_RESET}"
-        buf.append(f"\033[{start_row};{start_col}H{title}")
+        if start_row <= rows:
+            buf.append(f"\033[{start_row};{start_col}H{title}")
 
-        cursor_row = start_row + 2 + focus
-        cursor_col = start_col + 15 + fields[focus].cursor
+        cursor_row = min(rows, start_row + 2 + focus)
+        cursor_offset = 0
 
         for idx, f in enumerate(fields):
             r = start_row + 2 + idx
             if idx == focus:
                 pointer = f"{C_ORANGE}{C_BOLD}>{C_RESET}"
                 label = f"{C_BOLD}{f.label}{C_RESET}"
+                vis_text, cursor_offset = field_view(f.text, f.cursor, max_text_w)
             else:
                 pointer = " "
                 label = f"{C_DIM}{f.label}{C_RESET}"
-            line = f"{pointer} {label} : {f.text}"
-            buf.append(f"\033[{r};{start_col}H{line}")
+                vis_text = truncate_to_width(f.text, max_text_w)
+            if r <= rows:
+                line = f"{pointer} {label} : {vis_text}"
+                buf.append(f"\033[{r};{start_col}H{line}")
 
-        if error_msg:
-            err_row = start_row + 6
-            buf.append(f"\033[{err_row};{start_col}H{C_RED}{error_msg[:cols - start_col]}{C_RESET}")
-        else:
-            hint_row = start_row + 6
-            hint = "C-n/C-p: move  Enter/C-j/C-m: next/start  C-q: quit"
-            hint_col = max(1, (cols - len(hint)) // 2 + 1)
-            buf.append(f"\033[{hint_row};{hint_col}H{C_DIM}{hint}{C_RESET}")
+        footer_row = start_row + 7
+        if footer_row <= rows:
+            if error_msg:
+                err_vis = truncate_to_width(error_msg, max(1, cols - start_col))
+                buf.append(f"\033[{footer_row};{start_col}H{C_RED}{err_vis}{C_RESET}")
+            else:
+                hint = truncate_to_width(
+                    "C-n/C-p: move  Enter/C-j/C-m: next/start  C-q: quit",
+                    max(1, cols - 2),
+                )
+                hint_col = max(1, (cols - str_width(hint)) // 2 + 1)
+                buf.append(f"\033[{footer_row};{hint_col}H{C_DIM}{hint}{C_RESET}")
 
         # Show cursor at active field position
-        cursor_col = min(cols, cursor_col)
+        cursor_col = min(cols, start_col + 15 + cursor_offset)
         buf.append(f"\033[?25h\033[{cursor_row};{cursor_col}H")
 
         sys.stdout.write("".join(buf))
@@ -453,28 +523,29 @@ def run_config(term: Terminal) -> tuple[float, float, int] | None:
                 render()
                 continue
             # Last field: validate and start
+            session_title = fields[0].text.strip()
             try:
-                work_sec = parse_duration(fields[0].text)
+                work_sec = parse_duration(fields[1].text)
             except ValueError as e:
-                focus = 0
+                focus = 1
                 error_msg = f"Work time: {e}"
                 render()
                 continue
             try:
-                break_sec = parse_duration(fields[1].text)
+                break_sec = parse_duration(fields[2].text)
             except ValueError as e:
-                focus = 1
+                focus = 2
                 error_msg = f"Break time: {e}"
                 render()
                 continue
             try:
-                sets = parse_sets(fields[2].text)
+                sets = parse_sets(fields[3].text)
             except ValueError as e:
-                focus = 2
+                focus = 3
                 error_msg = f"Sets: {e}"
                 render()
                 continue
-            return work_sec, break_sec, sets
+            return session_title, work_sec, break_sec, sets
 
         if fields[focus].handle_key(key, kill_buf):
             error_msg = ""
@@ -535,7 +606,62 @@ def segment_at(segments: list[tuple[str, float, int]], elapsed: float) -> tuple[
     return last, segments[last][1]
 
 
-def run_timer(term: Terminal, work_sec: float, break_sec: float, sets: int) -> None:
+KEYBINDS_HELP: list[tuple[str, str]] = [
+    ("p", "Start / pause"),
+    ("Alt-s", "Skip current block"),
+    ("Alt-b", "Restart / previous block"),
+    ("C-l", "Redraw screen"),
+    ("?", "Toggle keybinds"),
+    ("q / C-c", "Quit"),
+]
+
+
+def _state_file_path() -> str:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    return os.path.join(runtime_dir, "r_pd.state")
+
+
+def run_timer(
+    term: Terminal,
+    work_sec: float,
+    break_sec: float,
+    sets: int,
+    title: str = "",
+) -> None:
+    title = title.strip()
+    state_path = _state_file_path()
+    last_written_state: str | None = None
+
+    def write_state(elapsed: float, seg_idx: int, seg_elapsed: float) -> None:
+        nonlocal last_written_state
+        kind, seg_dur, _ = segments[seg_idx]
+        if done or run_start is None:
+            code = 0
+        elif kind == "work":
+            code = 1
+        else:
+            code = 2
+        passed_sec = int(total_duration if done else max(0.0, elapsed))
+        h, rem_s = divmod(passed_sec, 3600)
+        m, s = divmod(rem_s, 60)
+        passed = f"{h}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+        payload = f"{code} {passed}"
+        if payload != last_written_state:
+            try:
+                tmp_path = f"{state_path}.tmp"
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    f.write(payload + "\n")
+                os.replace(tmp_path, state_path)
+                last_written_state = payload
+            except OSError:
+                pass
+
+    def remove_state() -> None:
+        try:
+            os.unlink(state_path)
+        except OSError:
+            pass
+
     segments = build_segments(work_sec, break_sec, sets)
     seg_starts: list[float] = []
     acc = 0.0
@@ -548,17 +674,24 @@ def run_timer(term: Terminal, work_sec: float, break_sec: float, sets: int) -> N
     run_start: float | None = time.monotonic()
     done = False
     last_seg_idx = 0
+    show_help = False
 
     def current_elapsed() -> float:
         if run_start is None:
             return accumulated
         return min(total_duration, accumulated + (time.monotonic() - run_start))
 
-    def render() -> None:
+    def sync_state() -> None:
+        elapsed = current_elapsed()
+        seg_idx, seg_elapsed = segment_at(segments, elapsed)
+        write_state(elapsed, seg_idx, seg_elapsed)
+
+    def render_timer() -> None:
         cols, rows = term.size()
         elapsed = current_elapsed()
         seg_idx, seg_elapsed = segment_at(segments, elapsed)
         kind, seg_dur, set_num = segments[seg_idx]
+        write_state(elapsed, seg_idx, seg_elapsed)
 
         # Build the [###·##·###] progress bar
         widths = compute_segment_widths(segments, work_sec, break_sec, sets, cols)
@@ -617,103 +750,174 @@ def run_timer(term: Terminal, work_sec: float, break_sec: float, sets: int) -> N
         time_plain = f"{rem_str}  ({format_mmss(elapsed)} / {format_mmss(total_duration)})"
         time_line = f"{C_BOLD}{rem_str}{C_RESET}  {C_DIM}({format_mmss(elapsed)} / {format_mmss(total_duration)}){C_RESET}"
 
-        hint_plain = "A-b: back   q: quit" if done else "p: start/pause   A-s: skip   A-b: back   q: quit"
-        hint_line = f"{C_DIM}{hint_plain}{C_RESET}"
-
-        # Center vertically
-        block_h = 6
-        top_row = max(1, (rows - block_h) // 2 + 1)
-
         def center_col(plain_len: int) -> int:
             return max(1, (cols - plain_len) // 2 + 1)
 
         out = ["\033[?25l\033[2J"]
-        out.append(f"\033[{top_row};{center_col(len(status_plain))}H{status_line}")
-        out.append(f"\033[{top_row + 1};{center_col(len(time_plain))}H{time_line}")
-        out.append(f"\033[{top_row + 3};{center_col(visible_bar_len)}H{bar_str}")
-        out.append(f"\033[{top_row + 5};{center_col(len(hint_plain))}H{hint_line}")
+
+        if title:
+            disp_title = truncate_to_width(title, max(1, cols - 4))
+            title_w = str_width(disp_title)
+            title_line = f"{C_BOLD}{disp_title}{C_RESET}"
+            block_h = 6
+            top_row = max(1, (rows - block_h) // 2 + 1)
+            if top_row <= rows:
+                out.append(f"\033[{top_row};{center_col(title_w)}H{title_line}")
+            status_row = top_row + 2
+        else:
+            block_h = 4
+            top_row = max(1, (rows - block_h) // 2 + 1)
+            status_row = top_row
+
+        if status_row <= rows:
+            out.append(f"\033[{status_row};{center_col(len(status_plain))}H{status_line}")
+        if status_row + 1 <= rows:
+            out.append(f"\033[{status_row + 1};{center_col(len(time_plain))}H{time_line}")
+        if status_row + 3 <= rows:
+            out.append(f"\033[{status_row + 3};{center_col(visible_bar_len)}H{bar_str}")
 
         sys.stdout.write("".join(out))
         sys.stdout.flush()
 
-    render()
+    def render_help() -> None:
+        cols, rows = term.size()
+        key_col_w = 9
+        table_w = key_col_w + 2 + max(len(desc) for _, desc in KEYBINDS_HELP)
+        block_h = len(KEYBINDS_HELP) + 4  # header + blank + items + blank + footer
+        start_row = max(1, (rows - block_h) // 2 + 1)
+        start_col = max(1, (cols - table_w) // 2 + 1)
 
-    while True:
-        # Tick faster while running for smooth updates
-        timeout = 0.1 if run_start is not None else 0.25
-        key = term.read_key(timeout=timeout)
+        out = ["\033[?25l\033[2J"]
+        if start_row <= rows:
+            out.append(f"\033[{start_row};{start_col}H{C_BOLD}Keybinds{C_RESET}")
 
-        now_elapsed = current_elapsed()
+        for idx, (k, desc) in enumerate(KEYBINDS_HELP):
+            r = start_row + 2 + idx
+            if r <= rows:
+                desc_vis = truncate_to_width(desc, max(1, cols - (start_col + key_col_w + 2)))
+                line = f"{C_ORANGE}{C_BOLD}{k:<{key_col_w}}{C_RESET}  {desc_vis}"
+                out.append(f"\033[{r};{start_col}H{line}")
 
-        # Check phase transitions & completion
-        if not done and run_start is not None:
-            if now_elapsed >= total_duration:
-                accumulated = total_duration
-                run_start = None
-                done = True
-                notify("done")
-                render()
-            else:
-                cur_idx, _ = segment_at(segments, now_elapsed)
-                if cur_idx != last_seg_idx:
-                    last_seg_idx = cur_idx
-                    next_kind = segments[cur_idx][0]
-                    notify(next_kind)
-                    render()
+        footer_row = start_row + 2 + len(KEYBINDS_HELP) + 1
+        if footer_row <= rows:
+            footer = truncate_to_width("? / Esc: close", max(1, cols - 2))
+            footer_col = max(1, (cols - str_width(footer)) // 2 + 1)
+            out.append(f"\033[{footer_row};{footer_col}H{C_DIM}{footer}{C_RESET}")
 
-        if term.resized:
-            term.resized = False
-            render()
+        sys.stdout.write("".join(out))
+        sys.stdout.flush()
 
-        if key is None:
-            if run_start is not None:
-                render()
-            continue
+    def render() -> None:
+        if show_help:
+            render_help()
+        else:
+            render_timer()
 
-        if key in ("q", "\x03"):  # q or C-c
-            return
+    try:
+        render()
 
-        if key == "\x0c":  # C-l
-            render()
-            continue
+        while True:
+            # Tick faster while running for smooth updates
+            timeout = 0.1 if run_start is not None else 0.25
+            key = term.read_key(timeout=timeout)
 
-        if key == "p" and not done:  # p: toggle pause/unpause
-            if run_start is None:
-                run_start = time.monotonic()
-            else:
-                accumulated = min(total_duration, accumulated + (time.monotonic() - run_start))
-                run_start = None
-            render()
-            continue
+            now_elapsed = current_elapsed()
 
-        if key == "ALT:s" and not done:  # Alt-s: skip current block (no notification, stops timer)
-            cur_idx, _ = segment_at(segments, now_elapsed)
-            next_idx = cur_idx + 1
-            run_start = None
-            if next_idx >= len(segments):
-                accumulated = total_duration
-                last_seg_idx = len(segments) - 1
-                done = True
-            else:
-                accumulated = seg_starts[next_idx]
-                last_seg_idx = next_idx
-            render()
-            continue
-
-        if key == "ALT:b":  # Alt-b: back to start of current block (or previous block if at 00:00; restarts last work block if done)
-            run_start = None
-            if done:
-                done = False
-                target_idx = len(segments) - 1
-            else:
-                cur_idx, seg_elapsed = segment_at(segments, now_elapsed)
-                if seg_elapsed <= 1e-6 and cur_idx > 0:
-                    target_idx = cur_idx - 1
+            # Check phase transitions & completion
+            if not done and run_start is not None:
+                if now_elapsed >= total_duration:
+                    accumulated = total_duration
+                    run_start = None
+                    done = True
+                    notify("done")
+                    sync_state()
+                    if not show_help:
+                        render_timer()
                 else:
-                    target_idx = cur_idx
-            accumulated = seg_starts[target_idx]
-            last_seg_idx = target_idx
-            render()
+                    cur_idx, _ = segment_at(segments, now_elapsed)
+                    if cur_idx != last_seg_idx:
+                        last_seg_idx = cur_idx
+                        next_kind = segments[cur_idx][0]
+                        notify(next_kind)
+                        sync_state()
+                        if not show_help:
+                            render_timer()
+
+            if term.resized:
+                term.resized = False
+                render()
+
+            if key is None:
+                if run_start is not None:
+                    if show_help:
+                        sync_state()
+                    else:
+                        render_timer()
+                continue
+
+            if show_help:
+                if key == "\x03":  # C-c
+                    return
+                if key == "\x0c":  # C-l
+                    render_help()
+                    continue
+                if key in ("?", "ESC"):
+                    show_help = False
+                    render_timer()
+                    continue
+                continue
+
+            if key in ("q", "\x03"):  # q or C-c
+                return
+
+            if key == "?":
+                show_help = True
+                render_help()
+                continue
+
+            if key == "\x0c":  # C-l
+                render_timer()
+                continue
+
+            if key == "p" and not done:  # p: toggle pause/unpause
+                if run_start is None:
+                    run_start = time.monotonic()
+                else:
+                    accumulated = min(total_duration, accumulated + (time.monotonic() - run_start))
+                    run_start = None
+                render_timer()
+                continue
+
+            if key == "ALT:s" and not done:  # Alt-s: skip current block (no notification, stops timer)
+                cur_idx, _ = segment_at(segments, now_elapsed)
+                next_idx = cur_idx + 1
+                run_start = None
+                if next_idx >= len(segments):
+                    accumulated = total_duration
+                    last_seg_idx = len(segments) - 1
+                    done = True
+                else:
+                    accumulated = seg_starts[next_idx]
+                    last_seg_idx = next_idx
+                render_timer()
+                continue
+
+            if key == "ALT:b":  # Alt-b: back to start of current block (or previous block if at 00:00; restarts last work block if done)
+                run_start = None
+                if done:
+                    done = False
+                    target_idx = len(segments) - 1
+                else:
+                    cur_idx, seg_elapsed = segment_at(segments, now_elapsed)
+                    if seg_elapsed <= 1e-6 and cur_idx > 0:
+                        target_idx = cur_idx - 1
+                    else:
+                        target_idx = cur_idx
+                accumulated = seg_starts[target_idx]
+                last_seg_idx = target_idx
+                render_timer()
+    finally:
+        remove_state()
 
 
 def main() -> int:
@@ -724,27 +928,35 @@ def main() -> int:
         action="store_true",
         help="Show interactive configuration screen before starting",
     )
+    parser.add_argument(
+        "-t",
+        "--title",
+        metavar="NAME",
+        default="",
+        help="Session name displayed above the timer",
+    )
     args = parser.parse_args()
 
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         sys.stderr.write("Error: interactive TTY required.\n")
         return 1
 
+    title = args.title.strip()
+
     with Terminal() as term:
         if args.config:
-            cfg = run_config(term)
+            cfg = run_config(term, initial_title=title)
             if cfg is None:
                 return 0
-            work_sec, break_sec, sets = cfg
+            title, work_sec, break_sec, sets = cfg
         else:
             work_sec = parse_duration(DEFAULT_WORK)
             break_sec = parse_duration(DEFAULT_BREAK)
             sets = parse_sets(DEFAULT_SETS)
-        run_timer(term, work_sec, break_sec, sets)
+        run_timer(term, work_sec, break_sec, sets, title=title)
 
     return 0
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

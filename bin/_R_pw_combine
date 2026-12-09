@@ -1,0 +1,1740 @@
+#!/usr/bin/python3
+"""
+pw-combine — Standalone PipeWire Multi-Sink Audio Combiner TUI for Arch Linux.
+
+Streams entire system audio simultaneously to multiple selected sinks (such as
+two Bluetooth headphones), with per-sink volume balancing, Bluetooth hotplug
+auto-refresh, automatic routing of active app streams, and clean restoration
+when stopped or terminated (Ctrl-C / SIGTERM / SIGHUP / crash).
+
+Zero external Python dependencies (uses Python 3 standard library + PipeWire/WirePlumber CLI).
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import curses
+import dataclasses
+import json
+import os
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Dict, List, Optional, Set, Tuple
+
+COMBINE_NODE_NAME = "pw_combine_tui_sink"
+COMBINE_INTERNAL_PROP = "pw.combine.tui.internal"
+INTERNAL_APP_ID = "org.pw-combine-tui.internal"
+PR_SET_PDEATHSIG = 1
+
+C_ENV = {**os.environ, "LC_ALL": "C", "LANG": "C"}
+
+
+# ---------------------------------------------------------------------------
+# Data Models
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass
+class SinkInfo:
+    id: int
+    serial: int
+    name: str
+    description: str
+    is_bluetooth: bool = False
+    bt_codec: str = ""
+    state: str = "idle"
+    volume: float = 1.0
+    muted: bool = False
+    is_default: bool = False
+
+
+@dataclasses.dataclass
+class StreamOverride:
+    node_id: int
+    prev_target_object: Optional[str]
+    prev_target_node: Optional[str]
+
+
+@dataclasses.dataclass
+class GraphSnapshot:
+    sinks: List[SinkInfo] = dataclasses.field(default_factory=list)
+    default_sink_name: Optional[str] = None
+    configured_default_sink_name: Optional[str] = None
+    combine_node_id: Optional[int] = None
+    combine_serial: Optional[int] = None
+    combine_volume: float = 1.0
+    combine_muted: bool = False
+    combine_linked_sink_names: Set[str] = dataclasses.field(default_factory=set)
+    active_apps: List[str] = dataclasses.field(default_factory=list)
+    error: Optional[str] = None
+    timestamp: float = 0.0
+
+
+# ---------------------------------------------------------------------------
+# Subprocess Helpers
+# ---------------------------------------------------------------------------
+
+
+def run_cmd(
+    args: List[str], timeout: float = 3.0
+) -> Tuple[int, str, str]:
+    """Run an external command with C locale and return (returncode, stdout, stderr)."""
+    try:
+        proc = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=C_ENV,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except FileNotFoundError:
+        return 127, "", f"Command not found: {args[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"Command timed out: {' '.join(args)}"
+    except Exception as exc:  # pragma: no cover - defensive
+        return 1, "", str(exc)
+
+
+def _set_pdeathsig_preexec() -> None:
+    """Ensure child process receives SIGTERM from the Linux kernel if parent dies (even SIGKILL)."""
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# PipeWire + WirePlumber Native Backend
+# ---------------------------------------------------------------------------
+
+
+class PipeWireBackend:
+    """Interfaces with PipeWire (pw-dump, pw-metadata, pipewire -c) and WirePlumber (wpctl)."""
+
+    def __init__(self) -> None:
+        self._discovery_order: Dict[str, int] = {}
+        self._next_order = 0
+
+        # Active combine session state
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._conf_path: Optional[str] = None
+        self._pactl_module_id: Optional[str] = None
+        self._orig_default_sink_name: Optional[str] = None
+        self._saved_stream_overrides: Dict[int, StreamOverride] = {}
+        self._active_target_names: Set[str] = set()
+        self._session_active = False
+
+    @staticmethod
+    def check_dependencies() -> Optional[str]:
+        missing = [
+            cmd for cmd in ("pipewire", "pw-dump", "wpctl") if shutil.which(cmd) is None
+        ]
+        if missing:
+            return (
+                f"Missing required PipeWire/WirePlumber tools: {', '.join(missing)}\n"
+                "Install them on Arch Linux with:\n"
+                "  sudo pacman -S pipewire wireplumber"
+            )
+        rc, _, err = run_cmd(["pw-dump"], timeout=3.0)
+        if rc != 0:
+            detail = err.strip() or "Could not connect to PipeWire daemon."
+            return f"PipeWire is not running or unreachable: {detail}"
+        return None
+
+    # ---- Graph Inspection ----
+
+    @staticmethod
+    def _parse_wpctl_volume(node_id: int) -> Optional[Tuple[float, bool]]:
+        rc, out, _ = run_cmd(["wpctl", "get-volume", str(node_id)], timeout=1.5)
+        if rc != 0 or not out:
+            return None
+        # Format in C locale: "Volume: 0.65" or "Volume: 0.65 [MUTED]"
+        m = re.search(r"Volume:\s*([0-9]+(?:\.[0-9]+)?)", out)
+        if not m:
+            return None
+        vol = float(m.group(1))
+        muted = "[MUTED]" in out.upper()
+        return vol, muted
+
+    @staticmethod
+    def _fallback_node_volume(node: dict) -> Tuple[float, bool]:
+        props_list = node.get("info", {}).get("params", {}).get("Props", [])
+        vol = 1.0
+        muted = False
+        if isinstance(props_list, list):
+            for p in props_list:
+                if not isinstance(p, dict):
+                    continue
+                if "mute" in p:
+                    muted = bool(p["mute"])
+                cvs = p.get("channelVolumes")
+                if isinstance(cvs, list) and cvs:
+                    avg = sum(max(0.0, float(v)) for v in cvs) / len(cvs)
+                    vol = avg ** (1.0 / 3.0)
+                elif "volume" in p:
+                    vol = max(0.0, float(p["volume"])) ** (1.0 / 3.0)
+        return vol, muted
+
+    @staticmethod
+    def _extract_metadata_name(val: object) -> Optional[str]:
+        if isinstance(val, dict):
+            name = val.get("name")
+            return str(name) if name else None
+        if isinstance(val, str):
+            val_s = val.strip()
+            if val_s.startswith("{"):
+                try:
+                    parsed = json.loads(val_s)
+                    if isinstance(parsed, dict) and parsed.get("name"):
+                        return str(parsed["name"])
+                except json.JSONDecodeError:
+                    pass
+            return val_s or None
+        return None
+
+    def _parse_raw_dump(self) -> Tuple[Optional[List[dict]], Optional[str]]:
+        rc, out, err = run_cmd(["pw-dump"], timeout=3.5)
+        if rc != 0:
+            return None, (err.strip() or f"pw-dump exited with code {rc}")
+        try:
+            data = json.loads(out)
+            if not isinstance(data, list):
+                return None, "Unexpected pw-dump JSON root (expected list)"
+            return data, None
+        except json.JSONDecodeError as exc:
+            return None, f"Failed to parse pw-dump output: {exc}"
+
+    def fetch_snapshot(self) -> GraphSnapshot:
+        raw, err = self._parse_raw_dump()
+        if raw is None:
+            return GraphSnapshot(error=err, timestamp=time.time())
+
+        default_sink_name: Optional[str] = None
+        configured_default_sink_name: Optional[str] = None
+        stream_meta: Dict[int, Dict[str, str]] = {}
+
+        nodes_by_id: Dict[int, dict] = {}
+        links: List[Tuple[int, int, str]] = []
+
+        for obj in raw:
+            if not isinstance(obj, dict):
+                continue
+            obj_type = obj.get("type", "")
+            obj_id = obj.get("id")
+            info = obj.get("info") or {}
+            props = info.get("props") or obj.get("props") or {}
+
+            if obj_type == "PipeWire:Interface:Metadata":
+                if props.get("metadata.name") == "default":
+                    for entry in obj.get("metadata") or []:
+                        if not isinstance(entry, dict):
+                            continue
+                        subj = entry.get("subject")
+                        key = entry.get("key")
+                        val = entry.get("value")
+                        if subj == 0 and key == "default.audio.sink":
+                            default_sink_name = self._extract_metadata_name(val)
+                        elif subj == 0 and key == "default.configured.audio.sink":
+                            configured_default_sink_name = self._extract_metadata_name(val)
+                        elif isinstance(subj, int) and isinstance(key, str):
+                            if isinstance(val, (dict, list)):
+                                stream_meta.setdefault(subj, {})[key] = json.dumps(val)
+                            else:
+                                stream_meta.setdefault(subj, {})[key] = (
+                                    str(val) if val is not None else ""
+                                )
+
+            elif obj_type == "PipeWire:Interface:Node" and isinstance(obj_id, int):
+                nodes_by_id[obj_id] = obj
+
+            elif obj_type == "PipeWire:Interface:Link":
+                out_id = info.get("output-node-id")
+                in_id = info.get("input-node-id")
+                lstate = str(info.get("state") or "")
+                if isinstance(out_id, int) and isinstance(in_id, int):
+                    links.append((out_id, in_id, lstate))
+
+        eff_default = default_sink_name or configured_default_sink_name
+
+        sinks: List[SinkInfo] = []
+        sink_id_to_name: Dict[int, str] = {}
+        combine_node_id: Optional[int] = None
+        combine_serial: Optional[int] = None
+        combine_client_id: Optional[int] = None
+        combine_volume = 1.0
+        combine_muted = False
+
+        for obj_id, node in nodes_by_id.items():
+            info = node.get("info") or {}
+            props = info.get("props") or {}
+            media_class = props.get("media.class", "")
+            node_name = str(props.get("node.name") or "")
+
+            if media_class != "Audio/Sink" or not node_name:
+                continue
+
+            serial_raw = props.get("object.serial", obj_id)
+            try:
+                serial = int(serial_raw)
+            except (TypeError, ValueError):
+                serial = obj_id
+
+            if (
+                node_name == COMBINE_NODE_NAME
+                or props.get(COMBINE_INTERNAL_PROP) == "true"
+            ):
+                combine_node_id = obj_id
+                combine_serial = serial
+                cid = props.get("client.id")
+                if isinstance(cid, int):
+                    combine_client_id = cid
+                wp_vol = self._parse_wpctl_volume(obj_id)
+                if wp_vol is not None:
+                    combine_volume, combine_muted = wp_vol
+                else:
+                    combine_volume, combine_muted = self._fallback_node_volume(node)
+                continue
+
+            # Track discovery order so list items never jump around on refresh
+            if node_name not in self._discovery_order:
+                self._discovery_order[node_name] = self._next_order
+                self._next_order += 1
+
+            desc = (
+                props.get("node.description")
+                or props.get("node.nick")
+                or node_name
+            )
+            is_bt = (
+                props.get("device.api") == "bluez5"
+                or node_name.startswith("bluez_output.")
+            )
+            bt_codec = str(props.get("api.bluez5.codec") or "").upper()
+            state = str(info.get("state") or "idle")
+
+            wp_vol = self._parse_wpctl_volume(obj_id)
+            if wp_vol is not None:
+                vol, muted = wp_vol
+            else:
+                vol, muted = self._fallback_node_volume(node)
+
+            sink_id_to_name[obj_id] = node_name
+            sinks.append(
+                SinkInfo(
+                    id=obj_id,
+                    serial=serial,
+                    name=node_name,
+                    description=str(desc),
+                    is_bluetooth=is_bt,
+                    bt_codec=bt_codec,
+                    state=state,
+                    volume=vol,
+                    muted=muted,
+                    is_default=(
+                        node_name == self._orig_default_sink_name
+                        if self._session_active and self._orig_default_sink_name
+                        else node_name == eff_default
+                    ),
+                )
+            )
+
+        sinks.sort(key=lambda s: self._discovery_order.get(s.name, 999999))
+
+        # Inspect links to identify active playback apps & which target sinks are linked
+        combine_linked_sink_names: Set[str] = set()
+        active_apps_set: List[str] = []
+
+        # Internal combine output streams belong to combine_client_id or carry COMBINE_INTERNAL_PROP
+        internal_stream_ids: Set[int] = set()
+        for obj_id, node in nodes_by_id.items():
+            props = (node.get("info") or {}).get("props") or {}
+            if (
+                props.get(COMBINE_INTERNAL_PROP) == "true"
+                or props.get("application.id") == INTERNAL_APP_ID
+                or (
+                    combine_client_id is not None
+                    and props.get("client.id") == combine_client_id
+                )
+                or str(props.get("node.name") or "").startswith("combine_output")
+            ):
+                internal_stream_ids.add(obj_id)
+
+        for out_id, in_id, _lstate in links:
+            # Link from combine output stream (or pulse combine sink) -> hardware sink
+            if in_id in sink_id_to_name and (
+                out_id in internal_stream_ids or out_id == combine_node_id
+            ):
+                combine_linked_sink_names.add(sink_id_to_name[in_id])
+
+            # Link from user app stream -> combine virtual sink
+            if combine_node_id is not None and in_id == combine_node_id:
+                app_node = nodes_by_id.get(out_id)
+                if app_node and out_id not in internal_stream_ids:
+                    aprops = (app_node.get("info") or {}).get("props") or {}
+                    if aprops.get("media.class") == "Stream/Output/Audio":
+                        app_label = (
+                            aprops.get("application.name")
+                            or aprops.get("node.nick")
+                            or aprops.get("media.name")
+                            or aprops.get("node.name")
+                            or f"Stream {out_id}"
+                        )
+                        app_s = str(app_label).strip()
+                        if app_s and app_s not in active_apps_set:
+                            active_apps_set.append(app_s)
+
+        # If streaming session is active, ensure any stray/pinned user streams are routed to combine sink
+        if self._session_active and combine_node_id is not None and combine_serial is not None:
+            self._route_stray_streams(
+                nodes_by_id=nodes_by_id,
+                links=links,
+                stream_meta=stream_meta,
+                internal_stream_ids=internal_stream_ids,
+                combine_node_id=combine_node_id,
+                combine_serial=combine_serial,
+            )
+
+        return GraphSnapshot(
+            sinks=sinks,
+            default_sink_name=eff_default,
+            configured_default_sink_name=configured_default_sink_name,
+            combine_node_id=combine_node_id,
+            combine_serial=combine_serial,
+            combine_volume=combine_volume,
+            combine_muted=combine_muted,
+            combine_linked_sink_names=combine_linked_sink_names,
+            active_apps=active_apps_set,
+            timestamp=time.time(),
+        )
+
+    @staticmethod
+    def _is_movable_user_stream(
+        obj_id: int, node: dict, internal_stream_ids: Set[int]
+    ) -> bool:
+        if obj_id in internal_stream_ids:
+            return False
+        info = node.get("info") or {}
+        props = info.get("props") or {}
+        if props.get("media.class") != "Stream/Output/Audio":
+            return False
+        # Skip internal monitors, peak detectors, and streams explicitly locked to a target
+        if str(props.get("stream.monitor") or "").lower() == "true":
+            return False
+        if str(props.get("node.dont-reconnect") or "").lower() == "true":
+            return False
+        if props.get(COMBINE_INTERNAL_PROP) == "true":
+            return False
+        app_id = str(props.get("application.id") or "")
+        if app_id in (INTERNAL_APP_ID, "org.PulseAudio.pavucontrol"):
+            return False
+        return True
+
+    def _route_stray_streams(
+        self,
+        nodes_by_id: Dict[int, dict],
+        links: List[Tuple[int, int, str]],
+        stream_meta: Dict[int, Dict[str, str]],
+        internal_stream_ids: Set[int],
+        combine_node_id: int,
+        combine_serial: int,
+    ) -> None:
+        linked_targets_by_stream: Dict[int, Set[int]] = {}
+        for out_id, in_id, _ in links:
+            linked_targets_by_stream.setdefault(out_id, set()).add(in_id)
+
+        for obj_id, node in nodes_by_id.items():
+            if not self._is_movable_user_stream(obj_id, node, internal_stream_ids):
+                continue
+            cur_targets = linked_targets_by_stream.get(obj_id, set())
+            meta = stream_meta.get(obj_id, {})
+            has_other_sink_link = bool(cur_targets) and (combine_node_id not in cur_targets)
+            pinned_elsewhere = (
+                "target.object" in meta
+                and meta.get("target.object") not in ("", str(combine_serial), COMBINE_NODE_NAME)
+            ) or (
+                "target.node" in meta
+                and meta.get("target.node") not in ("", str(combine_node_id))
+            )
+
+            if has_other_sink_link or pinned_elsewhere:
+                if obj_id not in self._saved_stream_overrides:
+                    self._saved_stream_overrides[obj_id] = StreamOverride(
+                        node_id=obj_id,
+                        prev_target_object=meta.get("target.object"),
+                        prev_target_node=meta.get("target.node"),
+                    )
+                if shutil.which("pw-metadata"):
+                    if "target.node" in meta:
+                        run_cmd(
+                            [
+                                "pw-metadata",
+                                "-n",
+                                "default",
+                                "-d",
+                                str(obj_id),
+                                "target.node",
+                            ],
+                            timeout=1.5,
+                        )
+                    run_cmd(
+                        [
+                            "pw-metadata",
+                            "-n",
+                            "default",
+                            str(obj_id),
+                            "target.object",
+                            str(combine_serial),
+                        ],
+                        timeout=1.5,
+                    )
+
+    # ---- Volume Controls ----
+
+    def set_volume(self, node_id: int, volume: float) -> None:
+        clamped = max(0.0, min(1.5, volume))
+        run_cmd(["wpctl", "set-volume", str(node_id), f"{clamped:.2f}"], timeout=1.5)
+
+    def toggle_mute(self, node_id: int) -> None:
+        run_cmd(["wpctl", "set-mute", str(node_id), "toggle"], timeout=1.5)
+
+    # ---- Combine Stream Lifecycle (MUST be called from main thread for PR_SET_PDEATHSIG) ----
+
+    @property
+    def is_streaming(self) -> bool:
+        if not self._session_active:
+            return False
+        if self._proc is not None and self._proc.poll() is not None:
+            return False
+        return True
+
+    def _build_combine_config(self, target_names: List[str]) -> str:
+        desc = f"Combined Output ({len(target_names)} sink{'s' if len(target_names) != 1 else ''})"
+        matches = [
+            {"media.class": "Audio/Sink", "node.name": name}
+            for name in target_names
+        ]
+        # PipeWire's config parser natively reads SPA-JSON (a superset of standard JSON).
+        # Using json.dumps guarantees safe escaping for arbitrary sink names.
+        cfg = {
+            "context.properties": {
+                "log.level": 1,
+                "mem.warn-mlock": False,
+                "mem.allow-mlock": True,
+            },
+            "context.spa-libs": {
+                "audio.convert.*": "audioconvert/libspa-audioconvert",
+                "support.*": "support/libspa-support",
+            },
+            "context.modules": [
+                {
+                    "name": "libpipewire-module-rt",
+                    "args": {"nice.level": -11},
+                    "flags": ["ifexists", "nofail"],
+                },
+                {"name": "libpipewire-module-protocol-native"},
+                {"name": "libpipewire-module-client-node"},
+                {"name": "libpipewire-module-adapter"},
+                {
+                    "name": "libpipewire-module-combine-stream",
+                    "args": {
+                        "combine.mode": "sink",
+                        "node.name": COMBINE_NODE_NAME,
+                        "node.description": desc,
+                        "combine.latency-compensate": True,
+                        "combine.props": {
+                            "audio.position": ["FL", "FR"],
+                            COMBINE_INTERNAL_PROP: "true",
+                        },
+                        "stream.props": {
+                            "stream.dont-remix": False,
+                            COMBINE_INTERNAL_PROP: "true",
+                            "application.id": INTERNAL_APP_ID,
+                        },
+                        "stream.rules": [
+                            {
+                                "matches": matches,
+                                "actions": {"create-stream": {}},
+                            }
+                        ],
+                    },
+                },
+            ],
+        }
+        return json.dumps(cfg, indent=2)
+
+    def start_combining(
+        self,
+        target_names: List[str],
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[bool, str]:
+        """Start combining audio to target_names and route system audio to the combined sink."""
+        if not target_names:
+            return False, "Select at least one sink with Space first."
+
+        # Clean up any prior session first
+        if self._session_active:
+            self.stop_combining()
+
+        snap = self.fetch_snapshot()
+        if snap.error:
+            return False, snap.error
+
+        if snap.default_sink_name and snap.default_sink_name != COMBINE_NODE_NAME:
+            self._orig_default_sink_name = snap.default_sink_name
+        elif (
+            snap.configured_default_sink_name
+            and snap.configured_default_sink_name != COMBINE_NODE_NAME
+        ):
+            self._orig_default_sink_name = snap.configured_default_sink_name
+
+        self._saved_stream_overrides.clear()
+        self._active_target_names = set(target_names)
+
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+        fd, conf_path = tempfile.mkstemp(
+            prefix="pw-combine-", suffix=".conf", dir=runtime_dir
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(self._build_combine_config(target_names))
+        except Exception as exc:
+            try:
+                os.unlink(conf_path)
+            except OSError:
+                pass
+            return False, f"Failed to write temporary PipeWire config: {exc}"
+
+        self._conf_path = conf_path
+
+        try:
+            self._proc = subprocess.Popen(
+                ["pipewire", "-c", conf_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=C_ENV,
+                start_new_session=True,
+                preexec_fn=_set_pdeathsig_preexec,
+            )
+        except Exception as exc:
+            self._cleanup_files()
+            return False, f"Failed to start pipewire combine process: {exc}"
+
+        self._session_active = True
+
+        # Wait up to 3.5s for the virtual combine sink to register in the PipeWire graph
+        deadline = time.monotonic() + 3.5
+        combine_id: Optional[int] = None
+        while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                self.stop_combining()
+                return False, "Cancelled."
+            if self._proc.poll() is not None:
+                stderr_out = ""
+                if self._proc.stderr:
+                    try:
+                        stderr_out = self._proc.stderr.read().strip()
+                    except Exception:
+                        pass
+                self._proc = None
+                # Attempt pactl fallback if pipewire -c failed on an unusual config
+                ok_fb, msg_fb = self._try_pactl_fallback(target_names)
+                if ok_fb:
+                    return True, msg_fb
+                self.stop_combining()
+                detail = stderr_out.splitlines()[-1] if stderr_out else "process exited early"
+                return False, f"Failed to create combine sink ({detail})"
+
+            poll_snap = self.fetch_snapshot()
+            if poll_snap.combine_node_id is not None:
+                combine_id = poll_snap.combine_node_id
+                break
+            time.sleep(0.08)
+
+        if combine_id is None:
+            self.stop_combining()
+            return False, "Timed out waiting for combined sink to appear in PipeWire."
+
+        # Set combined sink as system default and route active playback streams
+        rc, _, err = run_cmd(["wpctl", "set-default", str(combine_id)], timeout=2.0)
+        if rc != 0:
+            self.stop_combining()
+            return False, f"Failed to set combined sink as default: {err.strip()}"
+
+        # Brief settle and trigger a second snapshot pass to move any pinned streams
+        time.sleep(0.12)
+        self.fetch_snapshot()
+
+        return True, f"Streaming system audio to {len(target_names)} sink(s)"
+
+    def _try_pactl_fallback(self, target_names: List[str]) -> Tuple[bool, str]:
+        if shutil.which("pactl") is None:
+            return False, "pactl unavailable"
+        slaves = ",".join(target_names)
+        rc, out, _ = run_cmd(
+            [
+                "pactl",
+                "load-module",
+                "module-combine-sink",
+                f"sink_name={COMBINE_NODE_NAME}",
+                f"slaves={slaves}",
+                "sink_properties=device.description=Combined_Output",
+            ],
+            timeout=3.0,
+        )
+        if rc != 0 or not out.strip().isdigit():
+            return False, "pactl module-combine-sink failed"
+        self._pactl_module_id = out.strip()
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline:
+            poll_snap = self.fetch_snapshot()
+            if poll_snap.combine_node_id is not None:
+                run_cmd(
+                    ["wpctl", "set-default", str(poll_snap.combine_node_id)],
+                    timeout=2.0,
+                )
+                self.fetch_snapshot()
+                return True, f"Streaming system audio to {len(target_names)} sink(s) [pulse]"
+            time.sleep(0.08)
+        return False, "pactl sink did not appear"
+
+    def _cleanup_files(self) -> None:
+        if self._conf_path:
+            try:
+                os.unlink(self._conf_path)
+            except OSError:
+                pass
+            self._conf_path = None
+
+    def stop_combining(self) -> Optional[str]:
+        """Idempotently tear down combined sink and restore previous default sink & stream targets."""
+        if (
+            not self._session_active
+            and self._proc is None
+            and self._pactl_module_id is None
+        ):
+            self._cleanup_files()
+            return None
+
+        self._session_active = False
+        restored_name: Optional[str] = None
+
+        # 1. Restore previous default sink FIRST for seamless transition
+        if self._orig_default_sink_name:
+            raw, _ = self._parse_raw_dump()
+            if raw:
+                orig_id: Optional[int] = None
+                orig_serial: Optional[int] = None
+                for obj in raw:
+                    if (
+                        isinstance(obj, dict)
+                        and obj.get("type") == "PipeWire:Interface:Node"
+                    ):
+                        props = (obj.get("info") or {}).get("props") or {}
+                        if (
+                            props.get("media.class") == "Audio/Sink"
+                            and props.get("node.name") == self._orig_default_sink_name
+                        ):
+                            orig_id = obj.get("id")
+                            try:
+                                orig_serial = int(props.get("object.serial", orig_id))
+                            except (TypeError, ValueError):
+                                orig_serial = orig_id
+                            restored_name = str(
+                                props.get("node.description")
+                                or self._orig_default_sink_name
+                            )
+                            break
+                if orig_id is not None:
+                    run_cmd(["wpctl", "set-default", str(orig_id)], timeout=2.0)
+
+                # 2. Restore or clear per-stream target.object overrides we touched
+                if self._saved_stream_overrides and shutil.which("pw-metadata"):
+                    for stream_id, ov in list(self._saved_stream_overrides.items()):
+                        if ov.prev_target_object is not None:
+                            # Restore original target.object string/JSON token
+                            val = ov.prev_target_object
+                            run_cmd(
+                                [
+                                    "pw-metadata",
+                                    "-n",
+                                    "default",
+                                    str(stream_id),
+                                    "target.object",
+                                    val,
+                                ],
+                                timeout=1.5,
+                            )
+                        else:
+                            # Delete our temporary target.object entry so stream follows default sink
+                            run_cmd(
+                                [
+                                    "pw-metadata",
+                                    "-n",
+                                    "default",
+                                    "-d",
+                                    str(stream_id),
+                                    "target.object",
+                                ],
+                                timeout=1.5,
+                            )
+                        if ov.prev_target_node is not None:
+                            run_cmd(
+                                [
+                                    "pw-metadata",
+                                    "-n",
+                                    "default",
+                                    str(stream_id),
+                                    "target.node",
+                                    ov.prev_target_node,
+                                ],
+                                timeout=1.5,
+                            )
+        self._saved_stream_overrides.clear()
+
+        # 3. Stop child pipewire combine process (or unload pactl fallback module)
+        if self._proc is not None:
+            proc = self._proc
+            self._proc = None
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+            except Exception:
+                pass
+            finally:
+                if proc.stderr:
+                    try:
+                        proc.stderr.close()
+                    except Exception:
+                        pass
+
+        if self._pactl_module_id is not None:
+            mid = self._pactl_module_id
+            self._pactl_module_id = None
+            run_cmd(["pactl", "unload-module", mid], timeout=2.0)
+
+        self._cleanup_files()
+        self._active_target_names.clear()
+        return restored_name
+
+
+# ---------------------------------------------------------------------------
+# Mock Backend (--demo mode for testing UI without PipeWire)
+# ---------------------------------------------------------------------------
+
+
+class DemoBackend:
+    """In-memory simulated PipeWire graph used only when --demo is passed."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sinks: List[SinkInfo] = [
+            SinkInfo(
+                id=51,
+                serial=151,
+                name="bluez_output.88_C9_E8_11_22_33.1",
+                description="Sony WH-1000XM5",
+                is_bluetooth=True,
+                bt_codec="AAC",
+                state="idle",
+                volume=0.75,
+                muted=False,
+                is_default=True,
+            ),
+            SinkInfo(
+                id=64,
+                serial=164,
+                name="bluez_output.40_98_AD_44_55_66.1",
+                description="AirPods Pro",
+                is_bluetooth=True,
+                bt_codec="SBC_XQ",
+                state="suspended",
+                volume=0.65,
+                muted=False,
+                is_default=False,
+            ),
+            SinkInfo(
+                id=42,
+                serial=142,
+                name="alsa_output.pci-0000_00_1f.3.analog-stereo",
+                description="Built-in Audio Analog Stereo",
+                is_bluetooth=False,
+                state="suspended",
+                volume=0.50,
+                muted=False,
+                is_default=False,
+            ),
+            SinkInfo(
+                id=43,
+                serial=143,
+                name="alsa_output.pci-0000_03_00.1.hdmi-stereo",
+                description="HDMI / DisplayPort Audio",
+                is_bluetooth=False,
+                state="suspended",
+                volume=1.00,
+                muted=True,
+                is_default=False,
+            ),
+        ]
+        self._streaming = False
+        self._targets: Set[str] = set()
+        self._combine_vol = 1.0
+        self._combine_muted = False
+
+    @staticmethod
+    def check_dependencies() -> Optional[str]:
+        return None
+
+    @property
+    def is_streaming(self) -> bool:
+        return self._streaming
+
+    def fetch_snapshot(self) -> GraphSnapshot:
+        with self._lock:
+            sinks_copy = [dataclasses.replace(s) for s in self._sinks]
+            linked = {s.name for s in sinks_copy if s.name in self._targets}
+            return GraphSnapshot(
+                sinks=sinks_copy,
+                default_sink_name=(
+                    COMBINE_NODE_NAME if self._streaming else sinks_copy[0].name
+                ),
+                combine_node_id=999 if self._streaming else None,
+                combine_serial=1999 if self._streaming else None,
+                combine_volume=self._combine_vol,
+                combine_muted=self._combine_muted,
+                combine_linked_sink_names=linked if self._streaming else set(),
+                active_apps=["Firefox", "Spotify"] if self._streaming else [],
+                timestamp=time.time(),
+            )
+
+    def set_volume(self, node_id: int, volume: float) -> None:
+        with self._lock:
+            clamped = max(0.0, min(1.5, volume))
+            if node_id == 999:
+                self._combine_vol = clamped
+                return
+            for s in self._sinks:
+                if s.id == node_id:
+                    s.volume = clamped
+                    break
+
+    def toggle_mute(self, node_id: int) -> None:
+        with self._lock:
+            if node_id == 999:
+                self._combine_muted = not self._combine_muted
+                return
+            for s in self._sinks:
+                if s.id == node_id:
+                    s.muted = not s.muted
+                    break
+
+    def start_combining(
+        self,
+        target_names: List[str],
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[bool, str]:
+        if not target_names:
+            return False, "Select at least one sink with Space first."
+        with self._lock:
+            self._streaming = True
+            self._targets = set(target_names)
+            for s in self._sinks:
+                s.state = "running" if s.name in self._targets else "suspended"
+        return True, f"Streaming system audio to {len(target_names)} sink(s) [demo]"
+
+    def stop_combining(self) -> Optional[str]:
+        with self._lock:
+            if not self._streaming:
+                return None
+            self._streaming = False
+            self._targets.clear()
+            for s in self._sinks:
+                s.state = "idle" if s.is_default else "suspended"
+            return self._sinks[0].description
+
+
+# ---------------------------------------------------------------------------
+# Background State Poller & Async Volume Worker
+# ---------------------------------------------------------------------------
+
+
+class AsyncWorkers:
+    """Keeps UI keypresses 0ms-responsive by running pw-dump polling & wpctl calls off-thread."""
+
+    def __init__(self, backend: PipeWireBackend | DemoBackend) -> None:
+        self._backend = backend
+        self._lock = threading.Lock()
+        self._snapshot = GraphSnapshot()
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._vol_queue: "queue.Queue[Optional[Tuple[str, int, float]]]" = queue.Queue()
+
+        # Optimistic volume overlay: node_id -> (vol, muted, expire_monotonic)
+        self._optimistic: Dict[int, Tuple[float, bool, float]] = {}
+
+        self._poll_thread = threading.Thread(
+            target=self._poll_loop, name="pw-poller", daemon=True
+        )
+        self._vol_thread = threading.Thread(
+            target=self._vol_loop, name="pw-vol-worker", daemon=True
+        )
+
+    def start(self) -> None:
+        # Initial synchronous snapshot so first frame is immediately populated
+        snap = self._backend.fetch_snapshot()
+        with self._lock:
+            self._snapshot = snap
+        self._poll_thread.start()
+        self._vol_thread.start()
+
+    def shutdown(self) -> None:
+        self._stop.set()
+        self._wake.set()
+        self._vol_queue.put(None)
+
+    def trigger_refresh(self) -> None:
+        self._wake.set()
+
+    def get_snapshot(self) -> GraphSnapshot:
+        now = time.monotonic()
+        with self._lock:
+            snap = self._snapshot
+            # Expire stale optimistic overrides
+            expired = [nid for nid, (_, _, exp) in self._optimistic.items() if exp < now]
+            for nid in expired:
+                del self._optimistic[nid]
+            if not self._optimistic:
+                return snap
+
+            # Apply fresh optimistic volume/mute values so holding Left/Right never flickers
+            sinks = []
+            for s in snap.sinks:
+                ov = self._optimistic.get(s.id)
+                if ov is not None:
+                    sinks.append(dataclasses.replace(s, volume=ov[0], muted=ov[1]))
+                else:
+                    sinks.append(s)
+            c_vol = snap.combine_volume
+            c_muted = snap.combine_muted
+            if snap.combine_node_id is not None and snap.combine_node_id in self._optimistic:
+                c_vol, c_muted, _ = self._optimistic[snap.combine_node_id]
+            return dataclasses.replace(
+                snap, sinks=sinks, combine_volume=c_vol, combine_muted=c_muted
+            )
+
+    def queue_volume(self, node_id: int, new_vol: float, cur_muted: bool) -> None:
+        clamped = max(0.0, min(1.5, round(new_vol, 2)))
+        with self._lock:
+            self._optimistic[node_id] = (clamped, cur_muted, time.monotonic() + 1.8)
+        self._vol_queue.put(("vol", node_id, clamped))
+
+    def queue_mute_toggle(self, node_id: int, cur_vol: float, cur_muted: bool) -> None:
+        with self._lock:
+            self._optimistic[node_id] = (cur_vol, not cur_muted, time.monotonic() + 1.8)
+        self._vol_queue.put(("mute", node_id, 0.0))
+
+    def _poll_loop(self) -> None:
+        while not self._stop.is_set():
+            self._wake.wait(timeout=1.2)
+            self._wake.clear()
+            if self._stop.is_set():
+                break
+            snap = self._backend.fetch_snapshot()
+            with self._lock:
+                self._snapshot = snap
+
+    def _vol_loop(self) -> None:
+        while not self._stop.is_set():
+            item = self._vol_queue.get()
+            if item is None:
+                break
+            kind, node_id, val = item
+            # Coalesce queued volume updates for the same node if user holds arrow key
+            if kind == "vol":
+                while True:
+                    try:
+                        nxt = self._vol_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if nxt is None:
+                        self._backend.set_volume(node_id, val)
+                        return
+                    if nxt[0] == "vol" and nxt[1] == node_id:
+                        val = nxt[2]
+                    else:
+                        # Execute current then handle different command
+                        self._backend.set_volume(node_id, val)
+                        kind, node_id, val = nxt
+                        if kind != "vol":
+                            break
+                if kind == "vol":
+                    self._backend.set_volume(node_id, val)
+                elif kind == "mute":
+                    self._backend.toggle_mute(node_id)
+            elif kind == "mute":
+                self._backend.toggle_mute(node_id)
+            self._wake.set()
+
+
+# ---------------------------------------------------------------------------
+# Curses Two-Phase TUI
+# ---------------------------------------------------------------------------
+
+MODE_SELECT = "SELECT"
+MODE_STREAMING = "STREAMING"
+
+C_TITLE = 1
+C_ACTIVE = 2
+C_WARN = 3
+C_ERR = 4
+C_DIM = 5
+C_BT = 6
+C_CURSOR = 7
+
+
+class MultiSinkTUI:
+    def __init__(
+        self,
+        backend: PipeWireBackend | DemoBackend,
+        workers: AsyncWorkers,
+        stop_event: threading.Event,
+    ) -> None:
+        self.backend = backend
+        self.workers = workers
+        self.stop_event = stop_event
+
+        self.mode = MODE_SELECT
+        self.selected_names: Set[str] = set()
+        self.selected_labels: Dict[str, str] = {}
+        self.cursor_key: Optional[str] = None
+        self.scroll_offset = 0
+
+        self.status_msg = "Use Space to select sinks, then press Enter to stream system audio."
+        self.status_level = "info"  # "info" | "ok" | "warn" | "err"
+        self.restored_sink_msg: Optional[str] = None
+
+    @staticmethod
+    def _init_colors() -> bool:
+        if not curses.has_colors():
+            return False
+        try:
+            curses.start_color()
+            curses.use_default_colors()
+            curses.init_pair(C_TITLE, curses.COLOR_CYAN, -1)
+            curses.init_pair(C_ACTIVE, curses.COLOR_GREEN, -1)
+            curses.init_pair(C_WARN, curses.COLOR_YELLOW, -1)
+            curses.init_pair(C_ERR, curses.COLOR_RED, -1)
+            curses.init_pair(C_DIM, curses.COLOR_WHITE, -1)
+            curses.init_pair(C_BT, curses.COLOR_BLUE, -1)
+            curses.init_pair(C_CURSOR, curses.COLOR_BLACK, curses.COLOR_CYAN)
+            return True
+        except curses.error:
+            return False
+
+    @staticmethod
+    def _safe_addstr(
+        win: "curses._CursesWindow",
+        y: int,
+        x: int,
+        text: str,
+        attr: int = 0,
+    ) -> None:
+        h, w = win.getmaxyx()
+        if y < 0 or y >= h or x >= w:
+            return
+        if x < 0:
+            text = text[-x:]
+            x = 0
+        # Avoid writing to bottom-right cell (h-1, w-1), which raises curses.error
+        limit = (w - x - 1) if y == h - 1 else (w - x)
+        if limit <= 0:
+            return
+        clipped = text[:limit]
+        try:
+            win.addstr(y, x, clipped, attr)
+        except curses.error:
+            pass
+
+    @staticmethod
+    def _format_vol_bar(vol: float, muted: bool, bar_width: int = 10) -> str:
+        pct = int(round(vol * 100))
+        if muted:
+            return f"[{'─' * bar_width}] MUTED ({pct:3d}%)"
+        # Map 0..100% across bar_width (and show '+' marker if boosted >100%)
+        filled = max(0, min(bar_width, int(round(min(vol, 1.0) * bar_width))))
+        empty = bar_width - filled
+        boost = "+" if pct > 100 else " "
+        return f"[{'█' * filled}{'░' * empty}]{boost}{pct:3d}%"
+
+    def _get_nav_items(
+        self, snap: GraphSnapshot
+    ) -> List[Tuple[str, str, Optional[SinkInfo]]]:
+        """
+        Return list of (item_key, role, sink_or_none) for current mode:
+        - SELECT mode: all discovered hardware/Bluetooth sinks
+        - STREAMING mode: Master Combined Sink + all selected target sinks (including offline ones)
+        """
+        if self.mode == MODE_SELECT:
+            return [(s.name, "sink", s) for s in snap.sinks]
+
+        items: List[Tuple[str, str, Optional[SinkInfo]]] = []
+        if snap.combine_node_id is not None:
+            items.append(("__MASTER__", "master", None))
+
+        by_name = {s.name: s for s in snap.sinks}
+        # Preserve stable order: online sinks first in discovery order, then temporarily offline selected sinks
+        ordered_selected: List[str] = [
+            s.name for s in snap.sinks if s.name in self.selected_names
+        ]
+        for name in sorted(self.selected_names):
+            if name not in by_name:
+                ordered_selected.append(name)
+
+        for name in ordered_selected:
+            items.append((name, "target", by_name.get(name)))
+        return items
+
+    def _ensure_valid_cursor(
+        self, items: List[Tuple[str, str, Optional[SinkInfo]]]
+    ) -> int:
+        if not items:
+            self.cursor_key = None
+            return -1
+        keys = [k for k, _, _ in items]
+        if self.cursor_key in keys:
+            return keys.index(self.cursor_key)
+        # In SELECT mode prefer first sink; in STREAMING mode prefer first target sink
+        if self.mode == MODE_STREAMING and len(keys) > 1 and keys[0] == "__MASTER__":
+            self.cursor_key = keys[1]
+            return 1
+        self.cursor_key = keys[0]
+        return 0
+
+    def _set_status(self, msg: str, level: str = "info") -> None:
+        self.status_msg = msg
+        self.status_level = level
+
+    def _enter_streaming(self, stdscr: "curses._CursesWindow", snap: GraphSnapshot) -> None:
+        if not self.selected_names:
+            self._set_status("Select at least one sink with Space before pressing Enter.", "warn")
+            return
+
+        # Remember friendly labels for selected sinks in case a BT device disconnects mid-stream
+        for s in snap.sinks:
+            if s.name in self.selected_names:
+                self.selected_labels[s.name] = s.description
+
+        # Order targets matching displayed order
+        ordered = [s.name for s in snap.sinks if s.name in self.selected_names]
+        for name in sorted(self.selected_names):
+            if name not in ordered:
+                ordered.append(name)
+
+        self._set_status("Starting combined PipeWire sink and routing audio...", "info")
+        self._render(stdscr, snap, has_color=curses.has_colors())
+        stdscr.refresh()
+
+        ok, msg = self.backend.start_combining(ordered, cancel_event=self.stop_event)
+        self.workers.trigger_refresh()
+        if ok:
+            self.mode = MODE_STREAMING
+            self.cursor_key = ordered[0] if ordered else "__MASTER__"
+            self.scroll_offset = 0
+            self._set_status(msg, "ok")
+        else:
+            self.mode = MODE_SELECT
+            self._set_status(msg, "err")
+
+    def _exit_streaming_to_select(self) -> None:
+        restored = self.backend.stop_combining()
+        self.mode = MODE_SELECT
+        self.scroll_offset = 0
+        self.workers.trigger_refresh()
+        if restored:
+            self._set_status(
+                f"Stopped combining. Restored default output to: {restored}", "info"
+            )
+        else:
+            self._set_status("Stopped combining. Returned to sink selection.", "info")
+
+    def _adjust_highlighted_volume(
+        self,
+        snap: GraphSnapshot,
+        items: List[Tuple[str, str, Optional[SinkInfo]]],
+        idx: int,
+        delta: float,
+    ) -> None:
+        if idx < 0 or idx >= len(items):
+            return
+        _, role, sink = items[idx]
+        if role == "master":
+            if snap.combine_node_id is not None:
+                # Snap to clean 5% steps
+                snapped = round((snap.combine_volume + delta) * 20.0) / 20.0
+                self.workers.queue_volume(
+                    snap.combine_node_id, snapped, snap.combine_muted
+                )
+        elif sink is not None:
+            snapped = round((sink.volume + delta) * 20.0) / 20.0
+            self.workers.queue_volume(sink.id, snapped, sink.muted)
+
+    def _toggle_highlighted_mute(
+        self,
+        snap: GraphSnapshot,
+        items: List[Tuple[str, str, Optional[SinkInfo]]],
+        idx: int,
+    ) -> None:
+        if idx < 0 or idx >= len(items):
+            return
+        _, role, sink = items[idx]
+        if role == "master":
+            if snap.combine_node_id is not None:
+                self.workers.queue_mute_toggle(
+                    snap.combine_node_id, snap.combine_volume, snap.combine_muted
+                )
+        elif sink is not None:
+            self.workers.queue_mute_toggle(sink.id, sink.volume, sink.muted)
+
+    # ---- Rendering ----
+
+    def _render(
+        self,
+        stdscr: "curses._CursesWindow",
+        snap: GraphSnapshot,
+        has_color: bool,
+    ) -> None:
+        stdscr.erase()
+        h, w = stdscr.getmaxyx()
+
+        if h < 8 or w < 38:
+            self._safe_addstr(stdscr, 0, 0, "Terminal too small — resize window")
+            self._safe_addstr(stdscr, 1, 0, f"Mode: {self.mode} (Ctrl-C to exit)")
+            return
+
+        c_title = curses.color_pair(C_TITLE) | curses.A_BOLD if has_color else curses.A_BOLD
+        c_active = curses.color_pair(C_ACTIVE) | curses.A_BOLD if has_color else curses.A_BOLD
+        c_warn = curses.color_pair(C_WARN) if has_color else 0
+        c_err = curses.color_pair(C_ERR) | curses.A_BOLD if has_color else curses.A_BOLD
+        c_dim = curses.color_pair(C_DIM) | curses.A_DIM if has_color else curses.A_DIM
+        c_bt = curses.color_pair(C_BT) | curses.A_BOLD if has_color else 0
+
+        # Row 0: Header bar
+        title = "pw-combine · PipeWire Multi-Sink Audio Router"
+        if self.mode == MODE_STREAMING:
+            badge = f" ● LIVE ({len(self.selected_names)} sinks) "
+            self._safe_addstr(stdscr, 0, 1, title, c_title)
+            if w > len(title) + len(badge) + 4:
+                self._safe_addstr(stdscr, 0, w - len(badge) - 1, badge, c_active | curses.A_REVERSE)
+        else:
+            badge = f" SELECT ({len(self.selected_names)} checked) "
+            self._safe_addstr(stdscr, 0, 1, title, c_title)
+            if w > len(title) + len(badge) + 4:
+                self._safe_addstr(stdscr, 0, w - len(badge) - 1, badge, c_dim)
+
+        self._safe_addstr(stdscr, 1, 1, "─" * max(0, w - 2), c_dim)
+
+        # Row 2..3: Mode context banner
+        y = 2
+        if snap.error:
+            self._safe_addstr(stdscr, y, 2, f"PipeWire Error: {snap.error}", c_err)
+            y += 2
+        elif self.mode == MODE_SELECT:
+            self._safe_addstr(
+                stdscr,
+                y,
+                2,
+                "Select target sinks with [Space], then press [Enter] to combine system audio:",
+                curses.A_BOLD,
+            )
+            y += 2
+        else:
+            apps_str = (
+                ", ".join(snap.active_apps)
+                if snap.active_apps
+                else "Waiting for audio playback (all new & active apps route here)"
+            )
+            self._safe_addstr(
+                stdscr,
+                y,
+                2,
+                "● STREAMING ENTIRE SYSTEM AUDIO SIMULTANEOUSLY",
+                c_active,
+            )
+            self._safe_addstr(stdscr, y + 1, 2, f"Active apps: {apps_str}", c_dim)
+            y += 3
+
+        # Main list viewport
+        footer_rows = 3
+        list_height = max(1, h - y - footer_rows)
+        items = self._get_nav_items(snap)
+        cur_idx = self._ensure_valid_cursor(items)
+
+        if cur_idx >= 0:
+            if cur_idx < self.scroll_offset:
+                self.scroll_offset = cur_idx
+            elif cur_idx >= self.scroll_offset + list_height:
+                self.scroll_offset = cur_idx - list_height + 1
+        else:
+            self.scroll_offset = 0
+
+        if not items:
+            self._safe_addstr(
+                stdscr,
+                y,
+                4,
+                "No PipeWire audio sinks detected. Connect headphones and wait...",
+                c_warn,
+            )
+        else:
+            visible = items[self.scroll_offset : self.scroll_offset + list_height]
+            show_vol = w >= 68
+            vol_col_width = 24 if show_vol else 9
+
+            for rel_i, (key, role, sink) in enumerate(visible):
+                abs_i = self.scroll_offset + rel_i
+                row_y = y + rel_i
+                is_cur = abs_i == cur_idx
+                pointer = ">" if is_cur else " "
+
+                if role == "master":
+                    left = f"{pointer} [★] Master Combined Output"
+                    vol_text = (
+                        self._format_vol_bar(snap.combine_volume, snap.combine_muted, 8)
+                        if show_vol
+                        else (
+                            "MUTED"
+                            if snap.combine_muted
+                            else f"{int(round(snap.combine_volume * 100)):3d}%"
+                        )
+                    )
+                    attr = curses.A_REVERSE | curses.A_BOLD if is_cur else c_title
+                    self._draw_split_row(stdscr, row_y, w, left, vol_text, attr, vol_col_width)
+                    continue
+
+                if self.mode == MODE_SELECT and sink is not None:
+                    checked = "x" if sink.name in self.selected_names else " "
+                    tags: List[str] = []
+                    if sink.is_bluetooth:
+                        tags.append(f"BT·{sink.bt_codec}" if sink.bt_codec else "BT")
+                    if sink.is_default:
+                        tags.append("DEFAULT")
+                    tag_str = f"  [{', '.join(tags)}]" if tags else ""
+                    left = f"{pointer} [{checked}] {sink.description}{tag_str}"
+                    vol_text = (
+                        self._format_vol_bar(sink.volume, sink.muted, 8)
+                        if show_vol
+                        else ("MUTED" if sink.muted else f"{int(round(sink.volume * 100)):3d}%")
+                    )
+                    if is_cur:
+                        attr = curses.A_REVERSE | curses.A_BOLD
+                    elif sink.name in self.selected_names:
+                        attr = c_active
+                    elif sink.is_bluetooth:
+                        attr = c_bt
+                    else:
+                        attr = 0
+                    self._draw_split_row(stdscr, row_y, w, left, vol_text, attr, vol_col_width)
+
+                elif self.mode == MODE_STREAMING:
+                    if sink is None:
+                        label = self.selected_labels.get(key, key)
+                        left = f"{pointer} [x] {label}  (disconnected — auto-reconnects)"
+                        attr = curses.A_REVERSE if is_cur else c_warn
+                        self._draw_split_row(stdscr, row_y, w, left, "offline", attr, 10)
+                    else:
+                        self.selected_labels[sink.name] = sink.description
+                        is_linked = sink.name in snap.combine_linked_sink_names
+                        live_tag = "● LIVE" if is_linked else "◌ linking..."
+                        bt_tag = (
+                            f" [BT·{sink.bt_codec}]"
+                            if (sink.is_bluetooth and sink.bt_codec)
+                            else (" [BT]" if sink.is_bluetooth else "")
+                        )
+                        left = f"{pointer} [x] {sink.description}{bt_tag}  {live_tag}"
+                        vol_text = (
+                            self._format_vol_bar(sink.volume, sink.muted, 8)
+                            if show_vol
+                            else (
+                                "MUTED"
+                                if sink.muted
+                                else f"{int(round(sink.volume * 100)):3d}%"
+                            )
+                        )
+                        if is_cur:
+                            attr = curses.A_REVERSE | curses.A_BOLD
+                        elif is_linked:
+                            attr = c_active
+                        else:
+                            attr = c_warn
+                        self._draw_split_row(
+                            stdscr, row_y, w, left, vol_text, attr, vol_col_width
+                        )
+
+        # Status & Keybindings Footer
+        sep_y = h - 3
+        status_y = h - 2
+        keys_y = h - 1
+
+        self._safe_addstr(stdscr, sep_y, 1, "─" * max(0, w - 2), c_dim)
+
+        st_attr = {
+            "ok": c_active,
+            "warn": c_warn,
+            "err": c_err,
+        }.get(self.status_level, c_dim)
+        self._safe_addstr(stdscr, status_y, 2, self.status_msg, st_attr)
+
+        if self.mode == MODE_SELECT:
+            help_bar = (
+                "Space: select/deselect  Enter: stream  ↑/↓: move  "
+                "←/→: vol  m: mute  a: all  Ctrl-C: exit"
+            )
+        else:
+            help_bar = (
+                "Enter/Esc: back to selection  ↑/↓: move  "
+                "←/→: balance vol  m: mute  Ctrl-C: stop & exit"
+            )
+        self._safe_addstr(stdscr, keys_y, 2, help_bar, c_title)
+
+    def _draw_split_row(
+        self,
+        win: "curses._CursesWindow",
+        y: int,
+        w: int,
+        left: str,
+        right: str,
+        attr: int,
+        right_width: int,
+    ) -> None:
+        usable = max(10, w - 3)
+        max_left = max(8, usable - right_width - 2)
+        if len(left) > max_left:
+            left_clipped = left[: max_left - 1] + "…"
+        else:
+            left_clipped = left.ljust(max_left)
+        line = f"{left_clipped}  {right.rjust(right_width)}"
+        self._safe_addstr(win, y, 1, line.ljust(usable), attr)
+
+    # ---- Main Event Loop ----
+
+    def run(self, stdscr: "curses._CursesWindow") -> None:
+        has_color = self._init_colors()
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        stdscr.keypad(True)
+        # 50ms timeout gives crisp responsiveness + ≤50ms reaction to SIGINT/SIGTERM + live BT updates
+        stdscr.timeout(50)
+
+        while not self.stop_event.is_set():
+            # Detect if child combine process died unexpectedly while streaming
+            if self.mode == MODE_STREAMING and not self.backend.is_streaming:
+                self.backend.stop_combining()
+                self.mode = MODE_SELECT
+                self._set_status(
+                    "Combine stream process stopped unexpectedly; returned to selection.",
+                    "err",
+                )
+
+            snap = self.workers.get_snapshot()
+            items = self._get_nav_items(snap)
+            cur_idx = self._ensure_valid_cursor(items)
+
+            self._render(stdscr, snap, has_color)
+            stdscr.refresh()
+
+            try:
+                ch = stdscr.getch()
+            except KeyboardInterrupt:
+                self.stop_event.set()
+                break
+            except curses.error:
+                continue
+
+            if ch == -1:
+                continue
+
+            # Universal CSI/SS3 escape-sequence fallback for terminals ignoring smkx,
+            # while distinguishing a standalone Esc press cleanly.
+            if ch == 27:
+                stdscr.nodelay(True)
+                try:
+                    c1 = stdscr.getch()
+                    c2 = stdscr.getch() if c1 in (ord("["), ord("O")) else -1
+                finally:
+                    stdscr.timeout(50)
+                if c1 == -1:
+                    ch = 27  # Genuine standalone Esc key
+                elif c2 == ord("A"):
+                    ch = curses.KEY_UP
+                elif c2 == ord("B"):
+                    ch = curses.KEY_DOWN
+                elif c2 == ord("C"):
+                    ch = curses.KEY_RIGHT
+                elif c2 == ord("D"):
+                    ch = curses.KEY_LEFT
+                else:
+                    continue
+
+            if ch == 3:  # Ctrl-C raw fallback
+                self.stop_event.set()
+                break
+
+            if ch in (ord("q"), ord("Q")):
+                self.stop_event.set()
+                break
+
+            if ch in (curses.KEY_RESIZE, 12):  # Resize or Ctrl-L force full redraw
+                stdscr.clear()
+                continue
+
+            # Navigation: Up / Down / j / k
+            if ch in (curses.KEY_UP, ord("k"), ord("K")):
+                if items and cur_idx > 0:
+                    self.cursor_key = items[cur_idx - 1][0]
+            elif ch in (curses.KEY_DOWN, ord("j"), ord("J")):
+                if items and cur_idx < len(items) - 1:
+                    self.cursor_key = items[cur_idx + 1][0]
+
+            # Volume adjustment: Left / Right / - / + / h / l
+            elif ch in (curses.KEY_LEFT, ord("-"), ord("h"), ord("H")):
+                self._adjust_highlighted_volume(snap, items, cur_idx, -0.05)
+            elif ch in (curses.KEY_RIGHT, ord("+"), ord("="), ord("l"), ord("L")):
+                self._adjust_highlighted_volume(snap, items, cur_idx, +0.05)
+            elif ch in (ord("m"), ord("M")):
+                self._toggle_highlighted_mute(snap, items, cur_idx)
+
+            # Manual refresh
+            elif ch in (ord("r"), ord("R")):
+                self.workers.trigger_refresh()
+                self._set_status("Refreshed PipeWire sink list.", "info")
+
+            # Mode-specific keys
+            elif self.mode == MODE_SELECT:
+                if ch == ord(" "):
+                    if 0 <= cur_idx < len(items):
+                        sink = items[cur_idx][2]
+                        if sink is not None:
+                            if sink.name in self.selected_names:
+                                self.selected_names.remove(sink.name)
+                            else:
+                                self.selected_names.add(sink.name)
+                                self.selected_labels[sink.name] = sink.description
+                            n = len(self.selected_names)
+                            self._set_status(
+                                f"{n} sink{'s' if n != 1 else ''} selected — press Enter to start streaming."
+                                if n > 0
+                                else "No sinks selected — tap Space to select sinks.",
+                                "info",
+                            )
+                elif ch in (ord("a"), ord("A")):
+                    all_names = {s.name for s in snap.sinks}
+                    if all_names and all_names.issubset(self.selected_names):
+                        self.selected_names.clear()
+                        self._set_status("Cleared sink selection.", "info")
+                    else:
+                        for s in snap.sinks:
+                            self.selected_names.add(s.name)
+                            self.selected_labels[s.name] = s.description
+                        self._set_status(
+                            f"Selected all {len(self.selected_names)} sinks — press Enter to stream.",
+                            "info",
+                        )
+                elif ch in (curses.KEY_ENTER, 10, 13):
+                    self._enter_streaming(stdscr, snap)
+
+            elif self.mode == MODE_STREAMING:
+                # Enter, Esc, or Backspace returns to selection phase
+                if ch in (curses.KEY_ENTER, 10, 13, 27, curses.KEY_BACKSPACE, 127):
+                    self._exit_streaming_to_select()
+
+
+# ---------------------------------------------------------------------------
+# Entrypoint & Signal Cleanup
+# ---------------------------------------------------------------------------
+
+
+def parse_args(argv: List[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="pw-combine",
+        description=(
+            "Interactive PipeWire TUI to combine and stream entire system audio "
+            "to multiple sinks simultaneously (e.g., two Bluetooth headphones)."
+        ),
+    )
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="Run with simulated sinks (for testing the TUI without PipeWire).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parse_args(argv if argv is not None else sys.argv[1:])
+
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        print("Error: pw-combine requires an interactive terminal (TTY).", file=sys.stderr)
+        return 1
+
+    backend: PipeWireBackend | DemoBackend = (
+        DemoBackend() if args.demo else PipeWireBackend()
+    )
+
+    dep_err = backend.check_dependencies()
+    if dep_err:
+        print(dep_err, file=sys.stderr)
+        return 1
+
+    # Reduce curses ESC key delay so pressing Esc in Streaming Mode feels instantaneous
+    os.environ.setdefault("ESCDELAY", "25")
+
+    stop_event = threading.Event()
+
+    def _handle_signal(_signum: int, _frame: object) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGHUP, _handle_signal)
+
+    workers = AsyncWorkers(backend)
+    workers.start()
+
+    tui = MultiSinkTUI(backend=backend, workers=workers, stop_event=stop_event)
+    restored_sink: Optional[str] = None
+
+    try:
+        curses.wrapper(tui.run)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        # Shield cleanup from duplicate Ctrl-C presses while restoring default sink
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        workers.shutdown()
+        restored_sink = backend.stop_combining()
+
+    if restored_sink:
+        print(f"Stopped combining audio. Restored default output to: {restored_sink}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+

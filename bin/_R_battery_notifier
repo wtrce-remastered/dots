@@ -1,0 +1,36 @@
+#!/bin/bash
+set -u
+
+THRESHOLD=10
+INTERVAL=30
+
+bat_dir=""
+for d in /sys/class/power_supply/BAT*; do
+  if [[ -r "$d/capacity" && -r "$d/status" ]]; then
+    bat_dir="$d"
+    break
+  fi
+done
+
+# Desktop PC / no battery present
+if [[ -z "$bat_dir" ]]; then
+  exit 0
+fi
+
+notified=0
+
+while true; do
+  read -r cap < "$bat_dir/capacity" 2>/dev/null || cap=100
+  read -r status < "$bat_dir/status" 2>/dev/null || status="Unknown"
+
+  if [[ "$status" == "Discharging" ]] && (( cap <= THRESHOLD )); then
+    if (( notified == 0 )); then
+      notify-send -u critical -a "battery" "Low Battery" "Battery is at ${cap}%."
+      notified=1
+    fi
+  elif [[ "$status" != "Discharging" ]] || (( cap > THRESHOLD )); then
+    notified=0
+  fi
+
+  sleep "$INTERVAL"
+done
