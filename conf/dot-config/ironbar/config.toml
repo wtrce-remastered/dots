@@ -1,0 +1,51 @@
+position = "bottom"
+height = 20
+anchor_to_edges = true
+
+[[start]]
+type = "script"
+name = "workspace"
+cmd = "$HOME/.config/ironbar/scripts/workspace.sh"
+mode = "watch"
+
+[[center]]
+type = "custom"
+name = "time"
+bar = [
+  { type = "label", label = "{{1000:date '+%H:%M'}}" }
+]
+
+[[center]]
+type = "script"
+name = "pomodoro"
+cmd = "$HOME/.config/ironbar/scripts/pomodoro.sh"
+mode = "poll"
+interval = 1000
+
+[[end]]
+type = "script"
+name = "sysinfo"
+cmd = "$HOME/.config/ironbar/scripts/sysinfo.sh"
+mode = "poll"
+interval = 2000
+
+[[end]]
+type = "script"
+name = "status"
+cmd = "$HOME/.config/ironbar/scripts/status.sh"
+mode = "poll"
+interval = 1000
+
+[[end]]
+type = "script"
+name = "bluetooth"
+cmd = "$HOME/.config/ironbar/scripts/bluetooth.sh"
+mode = "poll"
+interval = 5000
+
+[[end]]
+type = "script"
+name = "battery"
+cmd = "$HOME/.config/ironbar/scripts/battery.sh"
+mode = "poll"
+interval = 10000
