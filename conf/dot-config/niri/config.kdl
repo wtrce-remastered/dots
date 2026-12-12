@@ -90,28 +90,30 @@ window-rule {
     default-window-height { fixed 25; }
 }
 
-workspace "_1"
-workspace "_2"
-workspace "_3"
-workspace "_4"
-workspace "_5"
-workspace "_6"
-workspace "_7"
-workspace "_8"
-workspace "_9"
-workspace "_10"
+workspace "1"
+workspace "2"
+workspace "3"
+workspace "4"
+workspace "5"
+workspace "6"
+workspace "7"
+workspace "8"
+workspace "9"
+workspace "10"
 
 binds {
     Mod+T { spawn "alacritty"; }
     Mod+S { spawn-sh "alacritty -e /usr/local/bin/_R_ts"; }
 
-    Mod+D { spawn "fuzzel"; }
+    Mod+D { spawn-sh "/home/tsd/.config/ironbar/scripts/shbar"; }
+    // Mod+D { spawn "fuzzel"; }
 
     Mod+N { spawn-sh "makoctl dismiss --all"; }
 
     Mod+Shift+R { spawn-sh "/usr/local/bin/_R_rec_audio"; }
 
     Mod+B { spawn-sh "chromium --profile-directory=Default"; }
+    Mod+Shift+B { spawn-sh "alacritty -T mini -e bluetui"; }
 
     Mod+U { spawn-sh "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"; }
     Mod+Shift+U { spawn-sh "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"; }
@@ -151,16 +153,16 @@ binds {
     Mod+9 { focus-workspace "9"; }
     Mod+0 { focus-workspace "10"; }
 
-    Mod+Shift+1 { move-column-to-workspace "1"; }
-    Mod+Shift+2 { move-column-to-workspace "2"; }
-    Mod+Shift+3 { move-column-to-workspace "3"; }
-    Mod+Shift+4 { move-column-to-workspace "4"; }
-    Mod+Shift+5 { move-column-to-workspace "5"; }
-    Mod+Shift+6 { move-column-to-workspace "6"; }
-    Mod+Shift+7 { move-column-to-workspace "7"; }
-    Mod+Shift+8 { move-column-to-workspace "8"; }
-    Mod+Shift+9 { move-column-to-workspace "9"; }
-    Mod+Shift+0 { move-column-to-workspace "10"; }
+    Mod+Ctrl+1 { move-column-to-workspace "1"; }
+    Mod+Ctrl+2 { move-column-to-workspace "2"; }
+    Mod+Ctrl+3 { move-column-to-workspace "3"; }
+    Mod+Ctrl+4 { move-column-to-workspace "4"; }
+    Mod+Ctrl+5 { move-column-to-workspace "5"; }
+    Mod+Ctrl+6 { move-column-to-workspace "6"; }
+    Mod+Ctrl+7 { move-column-to-workspace "7"; }
+    Mod+Ctrl+8 { move-column-to-workspace "8"; }
+    Mod+Ctrl+9 { move-column-to-workspace "9"; }
+    Mod+Ctrl+0 { move-column-to-workspace "10"; }
 
     Mod+Tab { focus-workspace-previous; }
 

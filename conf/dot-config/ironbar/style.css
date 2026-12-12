@@ -43,3 +43,21 @@ label {
   color: #ffffff;
   font-weight: bold;
 }
+
+#dmenu {
+  margin-left: 0;
+}
+
+.dmenu-input {
+  margin-right: 8px;
+}
+
+.dmenu-sel {
+  background-color: #ffffff;
+  color: #000000;
+}
+
+.dmenu-rest {
+  color: #888888;
+  margin-left: 8px;
+}

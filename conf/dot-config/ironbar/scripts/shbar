@@ -1,0 +1,798 @@
+#!/usr/bin/env python3
+"""Minimal dmenu-like bash launcher rendered inside Ironbar on Wayland/niri."""
+
+import array
+import collections
+import ctypes
+import html
+import json
+import mmap
+import os
+import re
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+IRONBAR_SOCK = os.path.join(RUNTIME_DIR, "ironbar-ipc.sock")
+PID_FILE = os.path.join(RUNTIME_DIR, "ironbar-dmenu.pid")
+HIST_FILE = os.path.expanduser("~/.cache/ironbar-dmenu-history")
+MAX_WIDTH = 70  # Cap width so center clock never shifts
+
+# XKB keysyms
+KEY_BACKSPACE = 0xFF08
+KEY_TAB = 0xFF09
+KEY_ISO_LEFT_TAB = 0xFE20
+KEY_RETURN = 0xFF0D
+KEY_KP_ENTER = 0xFF8D
+KEY_ESCAPE = 0xFF1B
+KEY_DELETE = 0xFFFF
+KEY_HOME = 0xFF50
+KEY_LEFT = 0xFF51
+KEY_UP = 0xFF52
+KEY_RIGHT = 0xFF53
+KEY_DOWN = 0xFF54
+KEY_END = 0xFF57
+
+
+# --- Ironbar IPC -------------------------------------------------------------
+
+_var_cache: dict[str, str] = {}
+
+
+def set_var(key: str, value: str) -> None:
+    if _var_cache.get(key) == value:
+        return
+    _var_cache[key] = value
+    payload = json.dumps(
+        {"command": "var", "subcommand": "set", "key": key, "value": value},
+        separators=(",", ":"),
+    ).encode()
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.connect(IRONBAR_SOCK)
+            s.sendall(payload)
+            s.shutdown(socket.SHUT_WR)
+            resp = s.recv(256)
+            if b'"ok"' in resp:
+                return
+            print(f"IPC error ({key}): {resp!r}", file=sys.stderr)
+    except OSError as e:
+        print(f"IPC socket failed ({IRONBAR_SOCK}): {e}", file=sys.stderr)
+    subprocess.run(["ironbar", "var", "set", key, value])
+
+
+# --- Bash completions & history ----------------------------------------------
+
+def load_history() -> list[str]:
+    try:
+        with open(HIST_FILE, "r", encoding="utf-8") as f:
+            return [line.rstrip("\n") for line in f if line.strip()]
+    except OSError:
+        return []
+
+
+def save_history(cmd: str) -> None:
+    os.makedirs(os.path.dirname(HIST_FILE), exist_ok=True)
+    hist = [c for c in load_history() if c != cmd]
+    hist.insert(0, cmd)
+    with open(HIST_FILE, "w", encoding="utf-8") as f:
+        f.write("\n".join(hist[:200]) + "\n")
+
+
+def load_commands(history: list[str]) -> list[str]:
+    seen: set[str] = set()
+    cmds: list[str] = []
+    for c in history:
+        if c not in seen:
+            seen.add(c)
+            cmds.append(c)
+    path_bins: set[str] = set()
+    for d in os.environ.get("PATH", "").split(":"):
+        try:
+            with os.scandir(d) as it:
+                for entry in it:
+                    if (
+                        entry.name not in seen
+                        and not entry.is_dir()
+                        and os.access(entry.path, os.X_OK)
+                    ):
+                        path_bins.add(entry.name)
+        except OSError:
+            pass
+    cmds.extend(sorted(path_bins))
+    return cmds
+
+
+def split_context(text: str) -> tuple[str, str, bool]:
+    """Return (prefix, current_token, is_command_position)."""
+    if " " not in text:
+        return "", text, True
+    head, token = text.rsplit(" ", 1)
+    is_cmd = head.rstrip().endswith(("|", ";", "&&", "||"))
+    return head + " ", token, is_cmd
+
+
+def complete_path(token: str) -> list[str]:
+    if "/" in token:
+        disp_dir, base = token.rsplit("/", 1)
+        disp_dir += "/"
+        real_dir = os.path.expanduser(disp_dir) or "/"
+    else:
+        disp_dir, base = "", token
+        real_dir = "."
+    show_hidden = base.startswith(".")
+    matches: list[str] = []
+    try:
+        with os.scandir(real_dir) as it:
+            for entry in it:
+                name = entry.name
+                if not show_hidden and name.startswith("."):
+                    continue
+                if name.startswith(base):
+                    suffix = "/" if entry.is_dir() else ""
+                    matches.append(disp_dir + name + suffix)
+    except OSError:
+        pass
+    matches.sort()
+    return matches
+
+
+def get_completions(text: str, commands: list[str]) -> tuple[list[str], bool]:
+    _, token, is_cmd = split_context(text)
+    if not is_cmd:
+        return complete_path(token), False
+    if not token:
+        return commands[:30], True
+    low = token.lower()
+    prefix = [c for c in commands if c.lower().startswith(low)]
+    substr = [c for c in commands if low in c.lower() and not c.lower().startswith(low)]
+    return prefix + substr, True
+
+
+# --- Readline word helpers ---------------------------------------------------
+
+def word_back(s: str, i: int) -> int:
+    while i > 0 and not s[i - 1].isalnum():
+        i -= 1
+    while i > 0 and s[i - 1].isalnum():
+        i -= 1
+    return i
+
+
+def word_fwd(s: str, i: int) -> int:
+    n = len(s)
+    while i < n and not s[i].isalnum():
+        i += 1
+    while i < n and s[i].isalnum():
+        i += 1
+    return i
+
+
+def transpose_words(s: str, cursor: int) -> tuple[str, int]:
+    spans = [(m.start(), m.end()) for m in re.finditer(r"[A-Za-z0-9]+", s)]
+    if len(spans) < 2:
+        return s, cursor
+    idx = len(spans) - 1
+    for i, (start, end) in enumerate(spans):
+        if cursor <= end:
+            idx = max(1, i)
+            break
+    (a0, a1), (b0, b1) = spans[idx - 1], spans[idx]
+    return s[:a0] + s[b0:b1] + s[a1:b0] + s[a0:a1] + s[b1:], b1
+
+
+# --- Minimal XKB wrapper (libxkbcommon.so.0) ---------------------------------
+
+class Xkb:
+    def __init__(self) -> None:
+        lib = ctypes.CDLL("libxkbcommon.so.0")
+        lib.xkb_context_new.argtypes = [ctypes.c_int]
+        lib.xkb_context_new.restype = ctypes.c_void_p
+        lib.xkb_keymap_new_from_string.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_int,
+        ]
+        lib.xkb_keymap_new_from_string.restype = ctypes.c_void_p
+        lib.xkb_keymap_unref.argtypes = [ctypes.c_void_p]
+        lib.xkb_state_new.argtypes = [ctypes.c_void_p]
+        lib.xkb_state_new.restype = ctypes.c_void_p
+        lib.xkb_state_unref.argtypes = [ctypes.c_void_p]
+        lib.xkb_state_update_mask.argtypes = [ctypes.c_void_p] + [ctypes.c_uint32] * 6
+        lib.xkb_state_key_get_one_sym.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        lib.xkb_state_key_get_one_sym.restype = ctypes.c_uint32
+        lib.xkb_state_key_get_utf8.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_size_t,
+        ]
+        lib.xkb_state_key_get_utf8.restype = ctypes.c_int
+        lib.xkb_state_mod_name_is_active.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int,
+        ]
+        lib.xkb_state_mod_name_is_active.restype = ctypes.c_int
+        lib.xkb_keymap_key_repeats.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        lib.xkb_keymap_key_repeats.restype = ctypes.c_int
+        self.lib = lib
+        self.ctx = lib.xkb_context_new(0)
+        self.keymap = None
+        self.state = None
+
+    def load_keymap(self, data: bytes) -> None:
+        if self.state:
+            self.lib.xkb_state_unref(self.state)
+        if self.keymap:
+            self.lib.xkb_keymap_unref(self.keymap)
+        self.keymap = self.lib.xkb_keymap_new_from_string(
+            self.ctx, data.rstrip(b"\0"), 1, 0
+        )
+        self.state = self.lib.xkb_state_new(self.keymap)
+
+    def update_mods(self, dep: int, lat: int, lock: int, grp: int) -> None:
+        if self.state:
+            self.lib.xkb_state_update_mask(self.state, dep, lat, lock, 0, 0, grp)
+
+    def decode(self, keycode: int) -> tuple[int, str, bool, bool, bool]:
+        if not self.state:
+            return 0, "", False, False, False
+        sym = self.lib.xkb_state_key_get_one_sym(self.state, keycode)
+        buf = ctypes.create_string_buffer(32)
+        n = self.lib.xkb_state_key_get_utf8(self.state, keycode, buf, 32)
+        txt = buf.value.decode("utf-8", errors="ignore") if n > 0 else ""
+        ctrl = self.lib.xkb_state_mod_name_is_active(self.state, b"Control", 8) > 0
+        alt = self.lib.xkb_state_mod_name_is_active(self.state, b"Mod1", 8) > 0
+        shift = self.lib.xkb_state_mod_name_is_active(self.state, b"Shift", 8) > 0
+        return sym, txt, ctrl, alt, shift
+
+    def repeats(self, keycode: int) -> bool:
+        return bool(self.keymap and self.lib.xkb_keymap_key_repeats(self.keymap, keycode))
+
+
+# --- Minimal Wayland layer-shell keyboard grabber ----------------------------
+
+def _wl_str(s: str) -> bytes:
+    b = s.encode("utf-8") + b"\0"
+    return struct.pack("=I", len(b)) + b + b"\0" * ((-len(b)) & 3)
+
+
+class WaylandKeyGrabber:
+    def __init__(self) -> None:
+        disp = os.environ.get("WAYLAND_DISPLAY", "wayland-0")
+        path = disp if os.path.isabs(disp) else os.path.join(RUNTIME_DIR, disp)
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(path)
+        self.rbuf = bytearray()
+        self.fds: collections.deque[int] = collections.deque()
+        self.xkb = Xkb()
+        self.repeat_rate = 25
+        self.repeat_delay = 400
+        self._next_id = 2
+        self.kbd_id = 0
+        self._init_surface()
+
+    def _alloc(self) -> int:
+        obj_id = self._next_id
+        self._next_id += 1
+        return obj_id
+
+    def _send(self, obj: int, op: int, payload: bytes = b"", fds=()) -> None:
+        hdr = struct.pack("=II", obj, ((8 + len(payload)) << 16) | op)
+        if fds:
+            anc = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))]
+            self.sock.sendmsg([hdr + payload], anc)
+        else:
+            self.sock.sendall(hdr + payload)
+
+    def _recv(self) -> bool:
+        data, anc, _, _ = self.sock.recvmsg(4096, socket.CMSG_SPACE(64))
+        if not data:
+            return False
+        self.rbuf.extend(data)
+        for lvl, typ, cdata in anc:
+            if lvl == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
+                self.fds.extend(array.array("i", cdata[: len(cdata) - (len(cdata) % 4)]))
+        return True
+
+    def _next_msg(self):
+        if len(self.rbuf) < 8:
+            return None
+        obj, size_op = struct.unpack_from("=II", self.rbuf, 0)
+        size = size_op >> 16
+        if size < 8 or len(self.rbuf) < size:
+            return None
+        payload = bytes(self.rbuf[8:size])
+        del self.rbuf[:size]
+        return obj, size_op & 0xFFFF, payload
+
+    def _init_surface(self) -> None:
+        reg_id = self._alloc()
+        sync_id = self._alloc()
+        self._send(1, 1, struct.pack("=I", reg_id))   # wl_display.get_registry
+        self._send(1, 0, struct.pack("=I", sync_id))  # wl_display.sync
+
+        globs: dict[str, tuple[int, int]] = {}
+        synced = False
+        while not synced:
+            if not self._recv():
+                raise RuntimeError("Wayland connection closed during handshake")
+            while (msg := self._next_msg()) is not None:
+                obj, op, payload = msg
+                if obj == reg_id and op == 0:
+                    name, slen = struct.unpack_from("=II", payload, 0)
+                    iface = payload[8 : 8 + slen - 1].decode("utf-8")
+                    ver = struct.unpack_from("=I", payload, 8 + ((slen + 3) & ~3))[0]
+                    globs[iface] = (name, ver)
+                elif obj == sync_id and op == 0:
+                    synced = True
+
+        def bind(iface: str, ver: int) -> int:
+            name, avail = globs[iface]
+            obj_id = self._alloc()
+            v = min(ver, avail)
+            self._send(reg_id, 0, struct.pack("=I", name) + _wl_str(iface) + struct.pack("=II", v, obj_id))
+            return obj_id
+
+        comp_id = bind("wl_compositor", 1)
+        shm_id = bind("wl_shm", 1)
+        self.seat_id = bind("wl_seat", 4)
+        layer_shell_id = bind("zwlr_layer_shell_v1", 1)
+
+        # 1x1 transparent ARGB8888 pixel
+        pool_id = self._alloc()
+        shm_fd = os.memfd_create("dmenu")
+        os.ftruncate(shm_fd, 4)
+        self._send(shm_id, 0, struct.pack("=Ii", pool_id, 4), fds=[shm_fd])
+        os.close(shm_fd)
+        self.buf_id = self._alloc()
+        self._send(pool_id, 0, struct.pack("=IiiiiI", self.buf_id, 0, 1, 1, 4, 0))
+        self._send(pool_id, 1)  # wl_shm_pool.destroy
+
+        # Surface with empty input region (mouse clicks pass through)
+        self.surf_id = self._alloc()
+        self._send(comp_id, 0, struct.pack("=I", self.surf_id))    # create_surface
+        region_id = self._alloc()
+        self._send(comp_id, 1, struct.pack("=I", region_id))       # create_region
+        self._send(self.surf_id, 5, struct.pack("=I", region_id))  # set_input_region
+        self._send(region_id, 0)                                   # wl_region.destroy
+
+        # Overlay layer surface with exclusive keyboard grab
+        self.layer_id = self._alloc()
+        self._send(
+            layer_shell_id, 0,
+            struct.pack("=IIII", self.layer_id, self.surf_id, 0, 3) + _wl_str("dmenu"),
+        )
+        self._send(self.layer_id, 0, struct.pack("=II", 1, 1))  # set_size(1, 1)
+        self._send(self.layer_id, 4, struct.pack("=I", 1))      # set_keyboard_interactivity(exclusive)
+        self._send(self.surf_id, 6)                             # commit
+
+    def run(self, on_key) -> None:
+        held: int | None = None
+        next_rep = 0.0
+        while True:
+            timeout = None
+            if held is not None and self.repeat_rate > 0:
+                timeout = max(0.0, next_rep - time.monotonic())
+            ready, _, _ = select.select([self.sock], [], [], timeout)
+            if not ready:
+                if held is not None:
+                    if not on_key(*self.xkb.decode(held)):
+                        return
+                    next_rep = time.monotonic() + 1.0 / self.repeat_rate
+                continue
+            if not self._recv():
+                return
+            while (msg := self._next_msg()) is not None:
+                obj, op, payload = msg
+                if obj == 1 and op == 0:  # wl_display.error
+                    err_obj, err_code, slen = struct.unpack_from("=III", payload, 0)
+                    err_msg = payload[12 : 12 + slen - 1].decode("utf-8", errors="replace")
+                    print(f"Wayland error (obj={err_obj} code={err_code}): {err_msg}", file=sys.stderr)
+                    return
+                elif obj == self.seat_id and op == 0:  # wl_seat.capabilities
+                    caps = struct.unpack_from("=I", payload, 0)[0]
+                    if (caps & 2) and not self.kbd_id:
+                        self.kbd_id = self._alloc()
+                        self._send(self.seat_id, 1, struct.pack("=I", self.kbd_id))  # get_keyboard
+                elif obj == self.layer_id and op == 0:  # layer_surface.configure
+                    serial = struct.unpack_from("=I", payload, 0)[0]
+                    self._send(self.layer_id, 6, struct.pack("=I", serial))              # ack_configure
+                    self._send(self.surf_id, 1, struct.pack("=Iii", self.buf_id, 0, 0))  # attach
+                    self._send(self.surf_id, 2, struct.pack("=iiii", 0, 0, 1, 1))        # damage
+                    self._send(self.surf_id, 6)                                          # commit
+                elif obj == self.layer_id and op == 1:  # layer_surface.closed
+                    return
+                elif obj == self.kbd_id:  # wl_keyboard
+                    if op == 0:  # keymap
+                        fmt, size = struct.unpack_from("=II", payload, 0)
+                        fd = self.fds.popleft()
+                        try:
+                            if fmt == 1 and size > 0:
+                                with mmap.mmap(fd, size, mmap.MAP_PRIVATE, mmap.PROT_READ) as m:
+                                    self.xkb.load_keymap(m[:size])
+                        finally:
+                            os.close(fd)
+                    elif op == 2:  # leave
+                        held = None
+                    elif op == 3:  # key
+                        _, _, key, state = struct.unpack_from("=IIII", payload, 0)
+                        kc = key + 8
+                        if state == 1:
+                            if not on_key(*self.xkb.decode(kc)):
+                                return
+                            if self.xkb.repeats(kc):
+                                held = kc
+                                next_rep = time.monotonic() + self.repeat_delay / 1000.0
+                        elif state == 0 and held == kc:
+                            held = None
+                    elif op == 4:  # modifiers
+                        _, dep, lat, lock, grp = struct.unpack_from("=IIIII", payload, 0)
+                        self.xkb.update_mods(dep, lat, lock, grp)
+                    elif op == 5:  # repeat_info
+                        self.repeat_rate, self.repeat_delay = struct.unpack_from("=ii", payload, 0)
+
+    def close(self) -> None:
+        self.sock.close()
+
+
+# --- Main prompt loop --------------------------------------------------------
+
+def toggle_existing() -> bool:
+    try:
+        with open(PID_FILE, "r", encoding="utf-8") as f:
+            pid = int(f.read().strip())
+        os.kill(pid, signal.SIGTERM)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def main() -> None:
+    if toggle_existing():
+        return
+
+    my_pid = os.getpid()
+    with open(PID_FILE, "w", encoding="utf-8") as f:
+        f.write(str(my_pid))
+
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+
+    history = load_history()
+    commands = load_commands(history)
+    text = ""
+    cursor = 0
+    sel_idx = 0
+    matches: list[str] = []
+    is_cmd = True
+    chosen_cmd: str | None = None
+    kill_buf = ""
+    undo_stack: list[tuple[str, int]] = []
+    yank_arg_idx = -1
+    yank_arg_span: tuple[int, int] | None = None
+
+    def push_undo() -> None:
+        if not undo_stack or undo_stack[-1] != (text, cursor):
+            undo_stack.append((text, cursor))
+            if len(undo_stack) > 100:
+                undo_stack.pop(0)
+
+    def refresh() -> None:
+        nonlocal matches, is_cmd, sel_idx
+        matches, is_cmd = get_completions(text, commands)
+        if matches:
+            sel_idx %= len(matches)
+        else:
+            sel_idx = 0
+
+        before = html.escape(text[:cursor], quote=False)
+        if cursor < len(text):
+            ch_under = "\u00a0" if text[cursor] == " " else html.escape(text[cursor], quote=False)
+            after = html.escape(text[cursor + 1 :], quote=False)
+            vis_len = len(text)
+        else:
+            ch_under = "\u00a0"
+            after = ""
+            vis_len = len(text) + 1
+
+        shown_in = f'{before}<span background="#dcdcdc" foreground="#000000">{ch_under}</span>{after}'
+        set_var("prompt_input", shown_in)
+
+        if matches:
+            sel = matches[sel_idx]
+            set_var("prompt_sel", f" {html.escape(sel, quote=False)} ")
+            budget = MAX_WIDTH - vis_len - len(sel) - 4
+            rest_items: list[str] = []
+            for item in matches[sel_idx + 1 : sel_idx + 15]:
+                if len(item) + 2 > budget:
+                    break
+                rest_items.append(item)
+                budget -= len(item) + 2
+            set_var("prompt_rest", html.escape("  ".join(rest_items), quote=False))
+        else:
+            set_var("prompt_sel", "")
+            set_var("prompt_rest", "")
+    def on_key(sym: int, ch: str, ctrl: bool, alt: bool, shift: bool) -> bool:
+        nonlocal text, cursor, sel_idx, chosen_cmd, kill_buf, yank_arg_idx, yank_arg_span
+
+        k = chr(sym).lower() if 0 <= sym < 128 else ""
+        if not (alt and k == "."):
+            yank_arg_idx = -1
+            yank_arg_span = None
+
+        # --- Cancel ---
+        if sym == KEY_ESCAPE or (ctrl and k in ("c", "g", "[")):
+            return False
+
+        # --- Execute (Enter / KP_Enter / C-m / C-j) ---
+        if sym in (KEY_RETURN, KEY_KP_ENTER) or (ctrl and k in ("m", "j")):
+            if not shift and is_cmd and matches and " " not in text:
+                chosen_cmd = matches[sel_idx]
+            else:
+                chosen_cmd = text.strip() or None
+            return False
+
+        # --- Redraw (C-l) ---
+        if ctrl and k == "l":
+            _var_cache.clear()
+            set_var("prompt_active", "true")
+            refresh()
+            return True
+
+        # --- Undo (C-_ / C-/) ---
+        if ctrl and k in ("_", "/", "-"):
+            if undo_stack:
+                text, cursor = undo_stack.pop()
+                sel_idx = 0
+                refresh()
+            return True
+
+        # --- Completion & navigation ---
+        if (sym == KEY_TAB and not shift) or (ctrl and k == "i"):
+            if matches:
+                push_undo()
+                prefix, _, cmd_pos = split_context(text)
+                pick = matches[sel_idx]
+                suffix = " " if cmd_pos and " " not in pick else ""
+                text = prefix + pick + suffix
+                cursor = len(text)
+                sel_idx = 0
+                refresh()
+            return True
+
+        if sym in (KEY_ISO_LEFT_TAB, KEY_UP) or (sym == KEY_TAB and shift) or (ctrl and k == "p"):
+            if matches:
+                sel_idx = (sel_idx - 1) % len(matches)
+                refresh()
+            return True
+
+        if sym == KEY_DOWN or (ctrl and k == "n"):
+            if matches:
+                sel_idx = (sel_idx + 1) % len(matches)
+                refresh()
+            return True
+
+        if alt and k == "<":
+            if matches:
+                sel_idx = 0
+                refresh()
+            return True
+
+        if alt and k == ">":
+            if matches:
+                sel_idx = len(matches) - 1
+                refresh()
+            return True
+
+        # --- Word & char movement ---
+        if (alt and k == "b") or ((ctrl or alt) and sym == KEY_LEFT):
+            cursor = word_back(text, cursor)
+            refresh()
+            return True
+
+        if (alt and k == "f") or ((ctrl or alt) and sym == KEY_RIGHT):
+            cursor = word_fwd(text, cursor)
+            refresh()
+            return True
+
+        if sym == KEY_LEFT or (ctrl and k == "b"):
+            cursor = max(0, cursor - 1)
+            refresh()
+            return True
+
+        if sym == KEY_RIGHT or (ctrl and k == "f"):
+            cursor = min(len(text), cursor + 1)
+            refresh()
+            return True
+
+        if sym == KEY_HOME or (ctrl and k == "a"):
+            cursor = 0
+            refresh()
+            return True
+
+        if sym == KEY_END or (ctrl and k == "e"):
+            cursor = len(text)
+            refresh()
+            return True
+
+        # --- Killing & deleting ---
+        if (alt or ctrl) and sym == KEY_BACKSPACE:
+            cut = word_back(text, cursor)
+            if cut < cursor:
+                push_undo()
+                kill_buf = text[cut:cursor]
+                text = text[:cut] + text[cursor:]
+                cursor = cut
+                sel_idx = 0
+                refresh()
+            return True
+
+        if (alt and k == "d") or ((ctrl or alt) and sym == KEY_DELETE):
+            end = word_fwd(text, cursor)
+            if end > cursor:
+                push_undo()
+                kill_buf = text[cursor:end]
+                text = text[:cursor] + text[end:]
+                sel_idx = 0
+                refresh()
+            return True
+
+        if sym == KEY_BACKSPACE or (ctrl and k == "h"):
+            if cursor > 0:
+                push_undo()
+                text = text[: cursor - 1] + text[cursor:]
+                cursor -= 1
+                sel_idx = 0
+                refresh()
+            return True
+
+        if sym == KEY_DELETE or (ctrl and k == "d"):
+            if ctrl and k == "d" and not text:
+                return False  # EOF on empty line, like bash
+            if cursor < len(text):
+                push_undo()
+                text = text[:cursor] + text[cursor + 1 :]
+                sel_idx = 0
+                refresh()
+            return True
+
+        if ctrl and k == "k":
+            if cursor < len(text):
+                push_undo()
+                kill_buf = text[cursor:]
+                text = text[:cursor]
+                sel_idx = 0
+                refresh()
+            return True
+
+        if ctrl and k == "u":
+            if cursor > 0:
+                push_undo()
+                kill_buf = text[:cursor]
+                text = text[cursor:]
+                cursor = 0
+                sel_idx = 0
+                refresh()
+            return True
+
+        if ctrl and k == "w":
+            left = text[:cursor].rstrip()
+            cut = left.rfind(" ") + 1 if " " in left else 0
+            if cut < cursor:
+                push_undo()
+                kill_buf = text[cut:cursor]
+                text = text[:cut] + text[cursor:]
+                cursor = cut
+                sel_idx = 0
+                refresh()
+            return True
+
+        # --- Yank (C-y) & Yank last history arg (A-.) ---
+        if ctrl and k == "y":
+            if kill_buf:
+                push_undo()
+                text = text[:cursor] + kill_buf + text[cursor:]
+                cursor += len(kill_buf)
+                sel_idx = 0
+                refresh()
+            return True
+
+        if alt and k == ".":
+            if history:
+                push_undo()
+                yank_arg_idx = (yank_arg_idx + 1) % len(history)
+                arg = history[yank_arg_idx].split()[-1]
+                if yank_arg_span:
+                    a, b = yank_arg_span
+                    text = text[:a] + arg + text[b:]
+                    cursor = a + len(arg)
+                    yank_arg_span = (a, cursor)
+                else:
+                    start = cursor
+                    text = text[:cursor] + arg + text[cursor:]
+                    cursor += len(arg)
+                    yank_arg_span = (start, cursor)
+                sel_idx = 0
+                refresh()
+            return True
+
+        # --- Transpose & case ---
+        if ctrl and k == "t":
+            if len(text) >= 2 and cursor > 0:
+                push_undo()
+                if cursor == len(text):
+                    text = text[:-2] + text[-1] + text[-2]
+                else:
+                    text = text[: cursor - 1] + text[cursor] + text[cursor - 1] + text[cursor + 1 :]
+                    cursor += 1
+                sel_idx = 0
+                refresh()
+            return True
+
+        if alt and k == "t":
+            new_text, new_cur = transpose_words(text, cursor)
+            if new_text != text:
+                push_undo()
+                text, cursor = new_text, new_cur
+                sel_idx = 0
+                refresh()
+            return True
+
+        if alt and k in ("u", "l", "c"):
+            end = word_fwd(text, cursor)
+            if end > cursor:
+                push_undo()
+                seg = text[cursor:end]
+                if k == "u":
+                    seg = seg.upper()
+                elif k == "l":
+                    seg = seg.lower()
+                else:
+                    seg = re.sub(r"[A-Za-z0-9]+", lambda m: m.group(0).capitalize(), seg, count=1)
+                text = text[:cursor] + seg + text[end:]
+                cursor = end
+                sel_idx = 0
+                refresh()
+            return True
+
+        # --- Normal character input ---
+        if not ctrl and not alt and ch and ord(ch[0]) >= 32 and ch != "\x7f":
+            push_undo()
+            text = text[:cursor] + ch + text[cursor:]
+            cursor += len(ch)
+            sel_idx = 0
+            refresh()
+
+        return True
+
+    grabber = WaylandKeyGrabber()
+    try:
+        refresh()
+        set_var("prompt_active", "true")
+        grabber.run(on_key)
+    finally:
+        grabber.close()
+        set_var("prompt_active", "")
+        set_var("prompt_input", "")
+        set_var("prompt_sel", "")
+        set_var("prompt_rest", "")
+        try:
+            with open(PID_FILE, "r", encoding="utf-8") as f:
+                if f.read().strip() == str(my_pid):
+                    os.unlink(PID_FILE)
+        except OSError:
+            pass
+
+    if chosen_cmd:
+        save_history(chosen_cmd)
+        subprocess.Popen(
+            ["bash", "-lc", chosen_cmd],
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+if __name__ == "__main__":
+    main()

@@ -2,11 +2,22 @@ position = "bottom"
 height = 20
 anchor_to_edges = true
 
+[ironvar_defaults]
+prompt_active = ""
+prompt_input = ""
+prompt_sel = ""
+prompt_rest = ""
+
 [[start]]
-type = "script"
-name = "workspace"
-cmd = "$HOME/.config/ironbar/scripts/workspace.sh"
-mode = "watch"
+type = "custom"
+name = "dmenu"
+show_if = "#prompt_active"
+transition_type = "none"
+bar = [
+  { type = "label", class = "dmenu-input", label = "$ #prompt_input" },
+  { type = "label", class = "dmenu-sel",   label = "#prompt_sel" },
+  { type = "label", class = "dmenu-rest",  label = "#prompt_rest" }
+]
 
 [[center]]
 type = "custom"
