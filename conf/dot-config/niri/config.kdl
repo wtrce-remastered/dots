@@ -36,6 +36,11 @@ output "eDP-1" {
     scale 1.4
 }
 
+output "DP-1" {
+    mode "2560x1440@179.999"
+    scale 1
+}
+
 layout {
     gaps 0
 
@@ -105,7 +110,7 @@ binds {
     Mod+T { spawn "alacritty"; }
     Mod+S { spawn-sh "alacritty -e /usr/local/bin/_R_ts"; }
 
-    Mod+D { spawn-sh "/home/tsd/.config/ironbar/scripts/shbar"; }
+    Mod+D { spawn-sh "$HOME/.config/ironbar/scripts/shbar"; }
     // Mod+D { spawn "fuzzel"; }
 
     Mod+N { spawn-sh "makoctl dismiss --all"; }
@@ -117,7 +122,8 @@ binds {
 
     Mod+U { spawn-sh "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"; }
     Mod+Shift+U { spawn-sh "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"; }
-    Mod+Shift+N { spawn-sh "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"; }
+
+    Mod+Shift+N { spawn-sh "/usr/local/bin/_R_toggle_network"; }
 
     Mod+Shift+D { spawn-sh "alacritty -e /usr/bin/btop"; }
 

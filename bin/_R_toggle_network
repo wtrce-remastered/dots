@@ -1,0 +1,26 @@
+#!/bin/bash
+
+# Check if nmcli is installed
+if ! command -v nmcli &> /dev/null; then
+    echo "Error: nmcli is not installed."
+    exit 1
+fi
+
+# Check networking status
+# nmcli networking output typically looks like "Networking:  enabled"
+# We check if the word "enabled" appears in the output.
+IS_ENABLED=$(nmcli networking | grep -i "enabled")
+
+if [ -n "$IS_ENABLED" ]; then
+    echo "Networking is currently ON. Turning it OFF..."
+    nmcli networking off
+else
+    echo "Networking is currently OFF. Turning it ON..."
+    nmcli networking on
+fi
+
+# Wait a moment for the change to apply
+sleep 2
+
+# Show current status
+nmcli networking
