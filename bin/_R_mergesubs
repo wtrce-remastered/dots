@@ -1,0 +1,247 @@
+#!/usr/bin/python3
+"""Merge a video file and a subtitle file into an output container using FFmpeg."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+MP4_EXTS = {".mp4", ".m4v", ".mov", ".3gp", ".3g2"}
+MKV_EXTS = {".mkv", ".mks"}
+WEBM_EXTS = {".webm"}
+TS_EXTS = {".ts", ".m2ts", ".mts"}
+
+BITMAP_SUB_CODECS = {
+    "hdmv_pgs_subtitle",
+    "dvd_subtitle",
+    "dvb_subtitle",
+    "xsub",
+    "dvb_teletext",
+}
+MKV_NATIVE_SUB_CODECS = {
+    "subrip",
+    "srt",
+    "ass",
+    "ssa",
+    "webvtt",
+    "hdmv_pgs_subtitle",
+    "dvd_subtitle",
+    "dvb_subtitle",
+}
+MKV_COPY_SUB_EXTS = {".srt", ".ass", ".ssa", ".vtt", ".sup", ".idx"}
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"Error: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def get_sub_codecs(ffprobe: str | None, path: Path) -> list[str] | None:
+    """Return list of subtitle codec names in `path`, or None if ffprobe is unavailable."""
+    if not ffprobe:
+        return None
+    result = subprocess.run(
+        [
+            ffprobe,
+            "-v", "error",
+            "-select_streams", "s",
+            "-show_entries", "stream=codec_name",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return None
+    return [line.strip().lower() for line in result.stdout.splitlines() if line.strip()]
+
+
+def pick_sub_encoder(out_ext: str, src_codec: str) -> str:
+    """Choose the best FFmpeg subtitle encoder for the given output container and source codec."""
+    is_bitmap = src_codec in BITMAP_SUB_CODECS
+
+    if out_ext in MP4_EXTS:
+        if src_codec == "dvd_subtitle":
+            return "copy"
+        if is_bitmap:
+            die(
+                f"Subtitle format '{src_codec}' is image-based and cannot be muxed into {out_ext}. "
+                "Use .mkv as the output format instead."
+            )
+        return "mov_text"
+
+    if out_ext in WEBM_EXTS:
+        if is_bitmap:
+            die(
+                f"Subtitle format '{src_codec}' is image-based and cannot be muxed into .webm. "
+                "Use .mkv as the output format instead."
+            )
+        return "copy" if src_codec == "webvtt" else "webvtt"
+
+    if out_ext in MKV_EXTS:
+        if src_codec in MKV_NATIVE_SUB_CODECS or is_bitmap:
+            return "copy"
+        return "srt"
+
+    if out_ext in TS_EXTS:
+        if src_codec in {"dvb_subtitle", "hdmv_pgs_subtitle", "dvb_teletext"}:
+            return "copy"
+        die(
+            f"Subtitle format '{src_codec}' is not well supported in {out_ext}. "
+            "Use .mkv or .mp4 as the output format instead."
+        )
+
+    return "copy"
+
+
+def fallback_sub_args(out_ext: str, sub_ext: str) -> list[str]:
+    """Fallback subtitle codec selection when ffprobe is not available."""
+    if out_ext in MP4_EXTS:
+        if sub_ext == ".sup":
+            die("PGS (.sup) subtitles cannot be muxed into MP4/MOV. Use .mkv instead.")
+        if sub_ext == ".idx":
+            return ["-c:s", "copy"]
+        return ["-c:s", "mov_text"]
+
+    if out_ext in WEBM_EXTS:
+        if sub_ext in {".sup", ".idx"}:
+            die("Image-based subtitles cannot be muxed into .webm. Use .mkv instead.")
+        return ["-c:s", "webvtt"]
+
+    if out_ext in MKV_EXTS:
+        return ["-c:s", "copy" if sub_ext in MKV_COPY_SUB_EXTS else "srt"]
+
+    return ["-c:s", "copy"]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Merge a video file and subtitle file into a single container.",
+        usage="%(prog)s [-f] video subs [output]",
+    )
+    parser.add_argument("video", help="Input video file path")
+    parser.add_argument("subs", help="Input subtitle file path")
+    parser.add_argument(
+        "output",
+        nargs="?",
+        help="Output video file path (optional when -f is used; defaults to replacing video)",
+    )
+    parser.add_argument(
+        "-f",
+        "--force",
+        action="store_true",
+        help="Overwrite the output file if it exists, or replace video in-place if output is omitted",
+    )
+    args = parser.parse_args()
+
+    if args.output is None:
+        if not args.force:
+            parser.error(
+                "the following arguments are required: output (or use -f to replace video in-place)"
+            )
+        args.output = args.video
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        die("ffmpeg is not installed or not found in PATH.")
+    ffprobe = shutil.which("ffprobe")
+
+    video_path = Path(args.video)
+    subs_path = Path(args.subs)
+    output_path = Path(args.output)
+
+    if not video_path.is_file():
+        die(f"Video file not found: {video_path}")
+    if not subs_path.is_file():
+        die(f"Subtitle file not found: {subs_path}")
+    if output_path.is_dir():
+        die(f"Output path is a directory: {output_path}")
+    if not output_path.parent.exists():
+        die(f"Output directory does not exist: {output_path.parent}")
+
+    out_ext = output_path.suffix.lower()
+    if not out_ext:
+        die("Output path must include a file extension (e.g., .mp4, .mkv, .webm).")
+
+    output_exists = output_path.exists()
+    if output_exists and not args.force:
+        die(f"Output file already exists: {output_path} (use -f to overwrite)")
+
+    # Determine stream mapping and subtitle codecs
+    video_map = "0:V?" if out_ext in WEBM_EXTS else "0:v?"
+    map_args = ["-map", video_map, "-map", "0:a?", "-map", "0:s?"]
+    if out_ext in MKV_EXTS:
+        map_args += ["-map", "0:t?"]
+    map_args += ["-map", "1:s"]
+
+    existing_subs = get_sub_codecs(ffprobe, video_path)
+    new_subs = get_sub_codecs(ffprobe, subs_path)
+
+    sub_codec_args: list[str] = []
+    if existing_subs is not None and new_subs is not None:
+        if not new_subs:
+            die(f"No subtitle streams found in: {subs_path}")
+        for idx, codec in enumerate(existing_subs + new_subs):
+            encoder = pick_sub_encoder(out_ext, codec)
+            if encoder != "copy":
+                sub_codec_args += [f"-c:s:{idx}", encoder]
+    else:
+        sub_codec_args = fallback_sub_args(out_ext, subs_path.suffix.lower())
+
+    # Write via a temp file when overwriting (handles in-place edits safely)
+    tmp_path: Path | None = None
+    target_path = output_path
+    if output_exists:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".merge_subs_",
+            suffix=out_ext,
+            dir=output_path.parent,
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        target_path = tmp_path
+
+    cmd = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel", "warning",
+        "-stats",
+        "-y" if tmp_path is not None else "-n",
+        "-i", str(video_path),
+        "-i", str(subs_path),
+        *map_args,
+        "-c", "copy",
+        *sub_codec_args,
+        str(target_path),
+    ]
+
+    try:
+        result = subprocess.run(cmd)
+        if result.returncode != 0:
+            die(
+                f"ffmpeg failed with exit code {result.returncode}. "
+                "(Note: if mixing incompatible video/audio codecs into a different container, "
+                "try outputting to .mkv instead.)",
+                code=result.returncode,
+            )
+
+        if tmp_path is not None:
+            shutil.copymode(output_path, tmp_path)
+            os.replace(tmp_path, output_path)
+            tmp_path = None
+    except KeyboardInterrupt:
+        print("\nAborted.", file=sys.stderr)
+        sys.exit(130)
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()
