@@ -108,7 +108,9 @@ workspace "10"
 
 binds {
     Mod+T { spawn "alacritty"; }
+
     Mod+S { spawn-sh "alacritty -e /usr/local/bin/_R_ts"; }
+    Mod+Shift+S { spawn-sh "alacritty -e /usr/local/bin/_R_nspawn_launch"; }
 
     Mod+D { spawn-sh "$HOME/.config/ironbar/scripts/shbar"; }
     // Mod+D { spawn "fuzzel"; }
